@@ -1,0 +1,480 @@
+const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const readline = require('readline');
+const { spawn, spawnSync } = require('child_process');
+const crypto = require('crypto');
+
+const PORT = process.env.PORT || 3737;
+const DATA_FILE = path.join(__dirname, 'data.json');
+const LOG_DIR = path.join(__dirname, 'logs');
+
+if (!fs.existsSync(LOG_DIR)) fs.mkdirSync(LOG_DIR, { recursive: true });
+
+const defaultState = {
+  model: 'claude-sonnet-4-6',
+  projects: [],
+  selectedProjectId: null,
+  condaEnv: null,
+  tasks: [],
+};
+
+function loadState() {
+  if (!fs.existsSync(DATA_FILE)) return { ...defaultState };
+  try {
+    const parsed = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    return { ...defaultState, ...parsed };
+  } catch {
+    return { ...defaultState };
+  }
+}
+
+function saveState() {
+  const snapshot = {
+    model: state.model,
+    projects: state.projects,
+    selectedProjectId: state.selectedProjectId,
+    condaEnv: state.condaEnv,
+    tasks: state.tasks.map((t) => ({
+      id: t.id,
+      title: t.title,
+      prompt: t.prompt,
+      dependencies: t.dependencies,
+      status: t.status,
+      exitCode: t.exitCode ?? null,
+      startedAt: t.startedAt ?? null,
+      finishedAt: t.finishedAt ?? null,
+      logFile: t.logFile ?? null,
+    })),
+  };
+  fs.writeFileSync(DATA_FILE, JSON.stringify(snapshot, null, 2));
+}
+
+const state = loadState();
+const runningProcs = new Map();
+
+function findTask(id) {
+  return state.tasks.find((t) => t.id === id);
+}
+
+function findProject(id) {
+  return state.projects.find((p) => p.id === id);
+}
+
+function getSelectedProject() {
+  return state.selectedProjectId ? findProject(state.selectedProjectId) : null;
+}
+
+function expandPath(p) {
+  if (!p) return p;
+  if (p.startsWith('~')) return path.join(os.homedir(), p.slice(1));
+  return path.resolve(p);
+}
+
+function truncate(s, max = 600) {
+  if (!s) return '';
+  if (s.length <= max) return s;
+  return s.slice(0, max) + `\n  …[truncated ${s.length - max} chars]`;
+}
+
+function indent(s, prefix = '  ') {
+  return String(s)
+    .split('\n')
+    .map((line) => prefix + line)
+    .join('\n');
+}
+
+function formatToolCall(name, input) {
+  if (!input || typeof input !== 'object') return `⚙  ${name}`;
+  if (name === 'Bash' && input.command) {
+    const firstLine = input.command.split('\n')[0];
+    const suffix = input.command.includes('\n') ? ' …' : '';
+    return `$ ${firstLine}${suffix}`;
+  }
+  if ((name === 'Read' || name === 'Write' || name === 'NotebookEdit') && input.file_path) {
+    return `⚙  ${name}  ${input.file_path}`;
+  }
+  if (name === 'Edit' && input.file_path) {
+    return `⚙  Edit  ${input.file_path}`;
+  }
+  if (name === 'Glob' && input.pattern) {
+    return `⚙  Glob  ${input.pattern}${input.path ? '  in ' + input.path : ''}`;
+  }
+  if (name === 'Grep' && input.pattern) {
+    const where = input.path ? '  in ' + input.path : '';
+    const glob = input.glob ? '  glob=' + input.glob : '';
+    return `⚙  Grep  /${input.pattern}/${where}${glob}`;
+  }
+  if (name === 'WebFetch' && input.url) {
+    return `⚙  WebFetch  ${input.url}`;
+  }
+  if (name === 'WebSearch' && input.query) {
+    return `⚙  WebSearch  ${input.query}`;
+  }
+  if (name === 'TodoWrite' || name === 'Task') {
+    return `⚙  ${name}`;
+  }
+  const keys = Object.keys(input).slice(0, 3);
+  return `⚙  ${name}  (${keys.join(', ')})`;
+}
+
+function extractToolResultText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((c) => (typeof c === 'string' ? c : c?.text || ''))
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
+
+function formatStreamEvent(ev) {
+  if (!ev || typeof ev !== 'object') return '';
+  if (ev.type === 'system' && ev.subtype === 'init') {
+    const parts = [];
+    parts.push('─────────────────────────────────────────');
+    if (ev.model) parts.push(`model: ${ev.model}`);
+    if (ev.cwd) parts.push(`cwd:   ${ev.cwd}`);
+    if (ev.session_id) parts.push(`session: ${ev.session_id}`);
+    parts.push('─────────────────────────────────────────\n');
+    return parts.join('\n');
+  }
+  if (ev.type === 'assistant' && ev.message?.content) {
+    const chunks = [];
+    for (const block of ev.message.content) {
+      if (block.type === 'text' && block.text) {
+        chunks.push(block.text.trim());
+      } else if (block.type === 'thinking' && block.thinking) {
+        chunks.push(`💭 ${indent(block.thinking.trim(), '   ')}`);
+      } else if (block.type === 'tool_use') {
+        chunks.push(formatToolCall(block.name, block.input));
+      }
+    }
+    return chunks.filter(Boolean).join('\n\n') + '\n\n';
+  }
+  if (ev.type === 'user' && ev.message?.content) {
+    const chunks = [];
+    for (const block of ev.message.content) {
+      if (block.type === 'tool_result') {
+        const text = extractToolResultText(block.content).trim();
+        if (!text) {
+          chunks.push(block.is_error ? '  ✗ (error, no output)' : '  ← (ok)');
+          continue;
+        }
+        const marker = block.is_error ? '  ✗ ' : '  ← ';
+        chunks.push(marker + indent(truncate(text), '    ').trimStart());
+      }
+    }
+    if (chunks.length === 0) return '';
+    return chunks.join('\n') + '\n\n';
+  }
+  if (ev.type === 'result') {
+    if (ev.subtype === 'success') {
+      const lines = ['─────────────────────────────────────────', '✓ Done'];
+      if (ev.duration_ms) lines.push(`  duration: ${(ev.duration_ms / 1000).toFixed(1)}s`);
+      if (ev.total_cost_usd) lines.push(`  cost: $${ev.total_cost_usd.toFixed(4)}`);
+      if (ev.num_turns) lines.push(`  turns: ${ev.num_turns}`);
+      lines.push('');
+      return lines.join('\n');
+    }
+    return `\n─────────────────────────────────────────\n✗ ended: ${ev.subtype || 'unknown'}\n${ev.result || ''}\n`;
+  }
+  return '';
+}
+
+function listCondaEnvs() {
+  try {
+    const r = spawnSync('conda', ['env', 'list', '--json'], { encoding: 'utf8' });
+    if (r.status !== 0) return [];
+    const parsed = JSON.parse(r.stdout);
+    const envs = parsed.envs || [];
+    return envs.map((envPath) => {
+      const name = path.basename(envPath);
+      return { name, path: envPath };
+    });
+  } catch {
+    return [];
+  }
+}
+
+function isUnblocked(task) {
+  if (task.status !== 'pending') return false;
+  return task.dependencies.every((depId) => {
+    const dep = findTask(depId);
+    return dep && dep.status === 'completed';
+  });
+}
+
+function anyDependencyFailed(task) {
+  return task.dependencies.some((depId) => {
+    const dep = findTask(depId);
+    return dep && (dep.status === 'failed' || dep.status === 'blocked');
+  });
+}
+
+function spawnTask(task) {
+  const project = getSelectedProject();
+  const cwd = project ? expandPath(project.path) : null;
+
+  task.status = 'running';
+  task.startedAt = new Date().toISOString();
+  task.exitCode = null;
+
+  const logFile = path.join(LOG_DIR, `${task.id}.log`);
+  task.logFile = path.basename(logFile);
+  const logStream = fs.createWriteStream(logFile, { flags: 'w' });
+  logStream.write(`=== Task: ${task.title} ===\n`);
+  logStream.write(`=== Model: ${state.model} ===\n`);
+  logStream.write(`=== Project: ${project ? project.name + ' (' + cwd + ')' : '(none)'} ===\n`);
+  logStream.write(`=== Conda env: ${state.condaEnv || '(none)'} ===\n`);
+  logStream.write(`=== Started: ${task.startedAt} ===\n\n`);
+
+  if (!cwd || !fs.existsSync(cwd)) {
+    logStream.write(`\n=== Error: project directory missing or not set ===\n`);
+    logStream.end();
+    task.status = 'failed';
+    task.exitCode = -1;
+    task.finishedAt = new Date().toISOString();
+    saveState();
+    return;
+  }
+
+  const claudeArgs = [
+    '-p',
+    '--model', state.model,
+    '--permission-mode', 'bypassPermissions',
+    '--output-format', 'stream-json',
+    '--verbose',
+    task.prompt,
+  ];
+
+  let command, args;
+  if (state.condaEnv) {
+    command = 'conda';
+    args = ['run', '-n', state.condaEnv, '--no-capture-output', 'claude', ...claudeArgs];
+  } else {
+    command = 'claude';
+    args = claudeArgs;
+  }
+
+  const child = spawn(command, args, {
+    cwd,
+    env: { ...process.env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  runningProcs.set(task.id, child);
+
+  const rl = readline.createInterface({ input: child.stdout });
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    try {
+      const ev = JSON.parse(line);
+      const text = formatStreamEvent(ev);
+      if (text) logStream.write(text);
+    } catch {
+      logStream.write(line + '\n');
+    }
+  });
+  child.stderr.on('data', (chunk) => logStream.write(`[stderr] ${chunk}`));
+
+  child.on('error', (err) => {
+    logStream.write(`\n=== Spawn error: ${err.message} ===\n`);
+  });
+
+  child.on('close', (code) => {
+    runningProcs.delete(task.id);
+    task.exitCode = code;
+    task.finishedAt = new Date().toISOString();
+    task.status = code === 0 ? 'completed' : 'failed';
+    logStream.write(`\n=== Finished: ${task.finishedAt} (exit ${code}) ===\n`);
+    logStream.end();
+    saveState();
+    tryDispatch();
+  });
+
+  saveState();
+}
+
+function tryDispatch() {
+  // Mark tasks blocked if any dependency failed.
+  for (const task of state.tasks) {
+    if (task.status === 'pending' && anyDependencyFailed(task)) {
+      task.status = 'blocked';
+    }
+  }
+  // Spawn all currently unblocked pending tasks in parallel.
+  for (const task of state.tasks) {
+    if (isUnblocked(task)) spawnTask(task);
+  }
+  saveState();
+}
+
+const app = express();
+app.use(express.json({ limit: '2mb' }));
+app.use(express.static(path.join(__dirname, 'public')));
+
+app.get('/api/state', (req, res) => {
+  res.json({
+    model: state.model,
+    projects: state.projects,
+    selectedProjectId: state.selectedProjectId,
+    condaEnv: state.condaEnv,
+    tasks: state.tasks,
+    runningCount: runningProcs.size,
+  });
+});
+
+app.get('/api/conda-envs', (req, res) => {
+  res.json({ envs: listCondaEnvs() });
+});
+
+app.post('/api/projects', (req, res) => {
+  const { name, path: projectPath } = req.body || {};
+  if (!name || !projectPath) {
+    return res.status(400).json({ error: 'name and path required' });
+  }
+  const expanded = expandPath(projectPath);
+  if (!fs.existsSync(expanded) || !fs.statSync(expanded).isDirectory()) {
+    return res.status(400).json({ error: `path not a directory: ${expanded}` });
+  }
+  const project = {
+    id: crypto.randomUUID(),
+    name: String(name).trim(),
+    path: projectPath,
+  };
+  state.projects.push(project);
+  if (!state.selectedProjectId) state.selectedProjectId = project.id;
+  saveState();
+  res.json(project);
+});
+
+app.delete('/api/projects/:id', (req, res) => {
+  const idx = state.projects.findIndex((p) => p.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'not found' });
+  const [removed] = state.projects.splice(idx, 1);
+  if (state.selectedProjectId === removed.id) {
+    state.selectedProjectId = state.projects[0]?.id || null;
+  }
+  saveState();
+  res.json({ ok: true });
+});
+
+app.put('/api/selected-project', (req, res) => {
+  const { id } = req.body || {};
+  if (id !== null && !findProject(id)) {
+    return res.status(400).json({ error: 'unknown project id' });
+  }
+  state.selectedProjectId = id;
+  saveState();
+  res.json({ selectedProjectId: state.selectedProjectId });
+});
+
+app.put('/api/conda-env', (req, res) => {
+  const { env } = req.body || {};
+  state.condaEnv = env && String(env).trim() ? String(env).trim() : null;
+  saveState();
+  res.json({ condaEnv: state.condaEnv });
+});
+
+app.put('/api/model', (req, res) => {
+  const { model } = req.body || {};
+  if (typeof model !== 'string' || !model.trim()) {
+    return res.status(400).json({ error: 'model required' });
+  }
+  state.model = model.trim();
+  saveState();
+  res.json({ model: state.model });
+});
+
+app.post('/api/tasks', (req, res) => {
+  const { title, prompt, dependencies } = req.body || {};
+  if (!title || !prompt) {
+    return res.status(400).json({ error: 'title and prompt required' });
+  }
+  const task = {
+    id: crypto.randomUUID(),
+    title: String(title).trim(),
+    prompt: String(prompt),
+    dependencies: Array.isArray(dependencies) ? dependencies.filter((d) => findTask(d)) : [],
+    status: 'pending',
+    exitCode: null,
+    startedAt: null,
+    finishedAt: null,
+    logFile: null,
+  };
+  state.tasks.push(task);
+  saveState();
+  res.json(task);
+});
+
+app.put('/api/tasks/:id', (req, res) => {
+  const task = findTask(req.params.id);
+  if (!task) return res.status(404).json({ error: 'not found' });
+  if (task.status === 'running') {
+    return res.status(409).json({ error: 'cannot edit running task' });
+  }
+  const { title, prompt, dependencies } = req.body || {};
+  if (title !== undefined) task.title = String(title).trim();
+  if (prompt !== undefined) task.prompt = String(prompt);
+  if (Array.isArray(dependencies)) {
+    task.dependencies = dependencies.filter((d) => d !== task.id && findTask(d));
+  }
+  saveState();
+  res.json(task);
+});
+
+app.post('/api/tasks/:id/reset', (req, res) => {
+  const task = findTask(req.params.id);
+  if (!task) return res.status(404).json({ error: 'not found' });
+  if (task.status === 'running') {
+    return res.status(409).json({ error: 'cannot reset running task' });
+  }
+  task.status = 'pending';
+  task.exitCode = null;
+  task.startedAt = null;
+  task.finishedAt = null;
+  saveState();
+  res.json(task);
+});
+
+app.delete('/api/tasks/:id', (req, res) => {
+  const idx = state.tasks.findIndex((t) => t.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'not found' });
+  if (state.tasks[idx].status === 'running') {
+    return res.status(409).json({ error: 'cannot delete running task' });
+  }
+  const removedId = state.tasks[idx].id;
+  state.tasks.splice(idx, 1);
+  for (const t of state.tasks) {
+    t.dependencies = t.dependencies.filter((d) => d !== removedId);
+  }
+  saveState();
+  res.json({ ok: true });
+});
+
+app.post('/api/work', (req, res) => {
+  tryDispatch();
+  res.json({ runningCount: runningProcs.size });
+});
+
+app.post('/api/stop', (req, res) => {
+  for (const child of runningProcs.values()) {
+    try { child.kill('SIGTERM'); } catch {}
+  }
+  res.json({ ok: true });
+});
+
+app.get('/api/logs/:id', (req, res) => {
+  const task = findTask(req.params.id);
+  if (!task || !task.logFile) return res.status(404).send('no log');
+  const p = path.join(LOG_DIR, task.logFile);
+  if (!fs.existsSync(p)) return res.status(404).send('no log');
+  res.type('text/plain').send(fs.readFileSync(p, 'utf8'));
+});
+
+app.listen(PORT, () => {
+  console.log(`SimpleOrchestrate listening on http://localhost:${PORT}`);
+});

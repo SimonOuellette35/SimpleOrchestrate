@@ -1,0 +1,12 @@
+{
+  "name": "simple-orchestrate",
+  "version": "0.1.0",
+  "description": "Simple UI to orchestrate Claude Code agent instances with task dependencies",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}

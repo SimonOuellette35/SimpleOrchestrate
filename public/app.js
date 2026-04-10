@@ -1,0 +1,539 @@
+const els = {
+  model: document.getElementById('model'),
+  project: document.getElementById('project'),
+  condaEnv: document.getElementById('conda-env'),
+  workBtn: document.getElementById('work-btn'),
+  stopBtn: document.getElementById('stop-btn'),
+  status: document.getElementById('status'),
+  projectsBtn: document.getElementById('projects-btn'),
+  projectsModal: document.getElementById('projects-modal'),
+  projectsClose: document.getElementById('projects-close'),
+  newProjectForm: document.getElementById('new-project-form'),
+  projectName: document.getElementById('project-name'),
+  projectPath: document.getElementById('project-path'),
+  projectsList: document.getElementById('projects-list'),
+  form: document.getElementById('task-form'),
+  formHeading: document.getElementById('task-form-heading'),
+  formMeta: document.getElementById('task-form-meta'),
+  title: document.getElementById('title'),
+  prompt: document.getElementById('prompt'),
+  depsList: document.getElementById('deps-list'),
+  taskSubmit: document.getElementById('task-submit'),
+  taskCancel: document.getElementById('task-cancel'),
+  taskReset: document.getElementById('task-reset'),
+  taskLog: document.getElementById('task-log'),
+  taskDelete: document.getElementById('task-delete'),
+  tasks: document.getElementById('tasks'),
+  newTicketBtn: document.getElementById('new-ticket-btn'),
+  consoleTitle: document.getElementById('console-title'),
+  consoleBody: document.getElementById('console-body'),
+  consoleClear: document.getElementById('console-clear'),
+  logModal: document.getElementById('log-modal'),
+  logTitle: document.getElementById('log-title'),
+  logBody: document.getElementById('log-body'),
+  logClose: document.getElementById('log-close'),
+};
+
+let currentState = {
+  model: 'claude-sonnet-4-6',
+  projects: [],
+  selectedProjectId: null,
+  condaEnv: null,
+  tasks: [],
+  runningCount: 0,
+};
+let condaEnvs = [];
+let viewingLogId = null;
+let editingTaskId = null;
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json' },
+    ...opts,
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || res.statusText);
+  return res.json();
+}
+
+async function refresh() {
+  currentState = await api('/api/state');
+  if (editingTaskId) {
+    const editing = currentState.tasks.find((t) => t.id === editingTaskId);
+    if (!editing) {
+      closeEditor();
+    } else {
+      renderMeta(editing);
+      const isRunning = editing.status === 'running';
+      const isCompleted = editing.status === 'completed';
+      const readOnly = isRunning || isCompleted;
+      setEditorReadOnly(readOnly);
+      els.taskDelete.disabled = isRunning;
+      els.formHeading.textContent = isRunning
+        ? 'Task (running — read only)'
+        : isCompleted
+        ? 'Task (completed — read only)'
+        : 'Edit task';
+      if (editing.logFile) els.taskLog.classList.remove('hidden');
+      if (editing.status !== 'pending' && editing.status !== 'running') {
+        els.taskReset.classList.remove('hidden');
+      } else {
+        els.taskReset.classList.add('hidden');
+      }
+    }
+  }
+  if (document.activeElement?.id !== 'model') {
+    if (![...els.model.options].some((o) => o.value === currentState.model)) {
+      const opt = document.createElement('option');
+      opt.value = currentState.model;
+      opt.textContent = currentState.model;
+      els.model.appendChild(opt);
+    }
+    els.model.value = currentState.model;
+  }
+  renderProjectSelect();
+  renderProjectsList();
+  renderCondaSelect();
+  els.status.textContent = `${currentState.runningCount} running · ${currentState.tasks.length} total`;
+  renderDeps();
+  renderTasks();
+  if (viewingLogId) refreshLog();
+  refreshConsole();
+}
+
+async function loadCondaEnvs() {
+  try {
+    const { envs } = await api('/api/conda-envs');
+    condaEnvs = envs;
+  } catch {
+    condaEnvs = [];
+  }
+  renderCondaSelect();
+}
+
+function renderProjectSelect() {
+  if (document.activeElement?.id === 'project') return;
+  const opts = ['<option value="">(none)</option>']
+    .concat(
+      currentState.projects.map(
+        (p) => `<option value="${p.id}">${escapeHtml(p.name)}</option>`
+      )
+    )
+    .join('');
+  els.project.innerHTML = opts;
+  els.project.value = currentState.selectedProjectId || '';
+}
+
+function renderProjectsList() {
+  if (currentState.projects.length === 0) {
+    els.projectsList.innerHTML = '<div class="empty">No projects yet</div>';
+    return;
+  }
+  els.projectsList.innerHTML = currentState.projects
+    .map(
+      (p) => `
+    <div class="project-row">
+      <div>
+        <div class="project-name">${escapeHtml(p.name)}</div>
+        <div class="project-path">${escapeHtml(p.path)}</div>
+      </div>
+      <button data-act="delete-project" data-id="${p.id}" class="danger">×</button>
+    </div>`
+    )
+    .join('');
+}
+
+function renderCondaSelect() {
+  if (document.activeElement?.id === 'conda-env') return;
+  const current = currentState.condaEnv || '';
+  const names = new Set(condaEnvs.map((e) => e.name));
+  if (current && !names.has(current)) names.add(current);
+  const opts = ['<option value="">(none)</option>']
+    .concat([...names].map((n) => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`))
+    .join('');
+  els.condaEnv.innerHTML = opts;
+  els.condaEnv.value = current;
+}
+
+let lastDepsSignature = '';
+function renderDeps() {
+  const tasks = currentState.tasks;
+  const signature = tasks.map((t) => `${t.id}:${t.title}:${t.status}`).join('|');
+  if (signature === lastDepsSignature) return;
+  const checkedBefore = new Set(
+    [...els.depsList.querySelectorAll('input:checked')].map((i) => i.value)
+  );
+  if (tasks.length === 0) {
+    els.depsList.innerHTML = '<div class="empty">No existing tasks</div>';
+    lastDepsSignature = signature;
+    return;
+  }
+  els.depsList.innerHTML = tasks
+    .map(
+      (t) => `
+    <label>
+      <input type="checkbox" value="${t.id}"${checkedBefore.has(t.id) ? ' checked' : ''} />
+      ${escapeHtml(t.title)} <span style="color:#5c6472">[${t.status}]</span>
+    </label>`
+    )
+    .join('');
+  lastDepsSignature = signature;
+}
+
+function buildTaskTree(tasks) {
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const childrenOf = new Map();
+  const roots = [];
+  for (const t of tasks) {
+    const parentId = t.dependencies.find((d) => byId.has(d));
+    if (!parentId) {
+      roots.push(t);
+    } else {
+      if (!childrenOf.has(parentId)) childrenOf.set(parentId, []);
+      childrenOf.get(parentId).push(t);
+    }
+  }
+  const rendered = new Set();
+  const ordered = [];
+  function walk(t, depth) {
+    if (rendered.has(t.id)) return;
+    rendered.add(t.id);
+    ordered.push({ task: t, depth });
+    for (const child of childrenOf.get(t.id) || []) walk(child, depth + 1);
+  }
+  for (const r of roots) walk(r, 0);
+  for (const t of tasks) if (!rendered.has(t.id)) ordered.push({ task: t, depth: 0 });
+  return ordered;
+}
+
+function computeLight(task, byId) {
+  if (task.status === 'running') return 'running';
+  if (task.status === 'completed') return 'completed';
+  if (task.status === 'failed') return 'failed';
+  if (task.status === 'blocked') return 'failed';
+  const depsUnmet = task.dependencies.some((d) => {
+    const dep = byId.get(d);
+    return !dep || dep.status !== 'completed';
+  });
+  return depsUnmet ? 'waiting' : 'idle';
+}
+
+const LIGHT_LABELS = {
+  running: 'running',
+  waiting: 'waiting on dependency',
+  idle: 'idle — no agent running',
+  completed: 'completed',
+  failed: 'failed',
+};
+
+function renderTasks() {
+  const tasks = currentState.tasks;
+  if (tasks.length === 0) {
+    els.tasks.innerHTML = '<p style="color:#5c6472">No tasks yet. Add one on the left.</p>';
+    return;
+  }
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const ordered = buildTaskTree(tasks);
+  els.tasks.innerHTML = ordered
+    .map(({ task: t, depth }) => {
+      const light = computeLight(t, byId);
+      const lightLabel = LIGHT_LABELS[light];
+      const arrow = depth > 0 ? '<div class="tree-arrow" aria-hidden="true">↳</div>' : '';
+      const selected = t.id === editingTaskId ? ' selected' : '';
+      return `
+      <div class="task-row" style="--depth:${depth}">
+        ${arrow}
+        <div class="task-compact${selected}" data-id="${t.id}" role="button" tabindex="0">
+          <span class="status-light ${light}" title="${lightLabel}"></span>
+          <span class="task-title">${escapeHtml(t.title)}</span>
+          <span class="badge ${t.status}">${t.status}</span>
+        </div>
+      </div>`;
+    })
+    .join('');
+}
+
+function escapeHtml(s) {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function openEditor(taskId) {
+  const task = currentState.tasks.find((t) => t.id === taskId);
+  if (!task) return;
+  editingTaskId = taskId;
+  els.formHeading.textContent = 'Edit task';
+  els.title.value = task.title;
+  els.prompt.value = task.prompt;
+  els.taskSubmit.textContent = 'Save';
+  els.taskCancel.classList.remove('hidden');
+  els.taskDelete.classList.remove('hidden');
+  if (task.logFile) els.taskLog.classList.remove('hidden');
+  else els.taskLog.classList.add('hidden');
+  if (task.status !== 'pending' && task.status !== 'running') {
+    els.taskReset.classList.remove('hidden');
+  } else {
+    els.taskReset.classList.add('hidden');
+  }
+  const readOnly = task.status === 'running' || task.status === 'completed';
+  setEditorReadOnly(readOnly);
+  if (task.status === 'running') {
+    els.formHeading.textContent = 'Task (running — read only)';
+  } else if (task.status === 'completed') {
+    els.formHeading.textContent = 'Task (completed — read only)';
+  }
+  els.taskDelete.disabled = task.status === 'running';
+
+  lastDepsSignature = '';
+  renderDeps();
+  for (const cb of els.depsList.querySelectorAll('input[type=checkbox]')) {
+    cb.checked = task.dependencies.includes(cb.value);
+    if (cb.value === task.id || readOnly) cb.disabled = true;
+  }
+  renderMeta(task);
+  renderTasks();
+  refreshConsole();
+}
+
+function setEditorReadOnly(readOnly) {
+  els.title.disabled = readOnly;
+  els.prompt.disabled = readOnly;
+  els.taskSubmit.disabled = readOnly;
+  els.taskDelete.disabled = readOnly;
+  for (const cb of els.depsList.querySelectorAll('input[type=checkbox]')) {
+    if (cb.value !== editingTaskId) cb.disabled = readOnly;
+  }
+}
+
+function closeEditor() {
+  editingTaskId = null;
+  els.formHeading.textContent = 'New task';
+  els.title.value = '';
+  els.prompt.value = '';
+  setEditorReadOnly(false);
+  els.taskSubmit.textContent = 'Add task';
+  els.taskCancel.classList.add('hidden');
+  els.taskDelete.classList.add('hidden');
+  els.taskLog.classList.add('hidden');
+  els.taskReset.classList.add('hidden');
+  els.formMeta.classList.add('hidden');
+  els.formMeta.innerHTML = '';
+  lastDepsSignature = '';
+  renderDeps();
+  renderTasks();
+  refreshConsole();
+}
+
+function renderMeta(task) {
+  const byId = new Map(currentState.tasks.map((t) => [t.id, t]));
+  const depNames = task.dependencies
+    .map((d) => byId.get(d)?.title || '?')
+    .map(escapeHtml);
+  const parts = [];
+  parts.push(`<div><strong>Status:</strong> ${escapeHtml(task.status)}</div>`);
+  if (depNames.length) parts.push(`<div><strong>Depends on:</strong> ${depNames.join(', ')}</div>`);
+  if (task.startedAt) parts.push(`<div><strong>Started:</strong> ${new Date(task.startedAt).toLocaleString()}</div>`);
+  if (task.finishedAt) parts.push(`<div><strong>Finished:</strong> ${new Date(task.finishedAt).toLocaleString()}</div>`);
+  if (task.exitCode !== null && task.exitCode !== undefined) {
+    parts.push(`<div><strong>Exit code:</strong> ${task.exitCode}</div>`);
+  }
+  els.formMeta.innerHTML = parts.join('');
+  els.formMeta.classList.remove('hidden');
+}
+
+els.form.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const deps = [...els.depsList.querySelectorAll('input:checked')].map((i) => i.value);
+  const body = {
+    title: els.title.value,
+    prompt: els.prompt.value,
+    dependencies: deps,
+  };
+  try {
+    if (editingTaskId) {
+      await api(`/api/tasks/${editingTaskId}`, { method: 'PUT', body });
+      closeEditor();
+    } else {
+      await api('/api/tasks', { method: 'POST', body });
+      els.title.value = '';
+      els.prompt.value = '';
+      lastDepsSignature = '';
+      renderDeps();
+    }
+    refresh();
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+els.taskCancel.addEventListener('click', () => closeEditor());
+
+els.taskDelete.addEventListener('click', async () => {
+  if (!editingTaskId) return;
+  if (!confirm('Delete this task?')) return;
+  try {
+    await api(`/api/tasks/${editingTaskId}`, { method: 'DELETE' });
+    closeEditor();
+    refresh();
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+els.taskReset.addEventListener('click', async () => {
+  if (!editingTaskId) return;
+  try {
+    await api(`/api/tasks/${editingTaskId}/reset`, { method: 'POST' });
+    const id = editingTaskId;
+    await refresh();
+    openEditor(id);
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+els.taskLog.addEventListener('click', () => {
+  if (!editingTaskId) return;
+  const task = currentState.tasks.find((t) => t.id === editingTaskId);
+  if (!task) return;
+  viewingLogId = editingTaskId;
+  els.logTitle.textContent = `Log — ${task.title}`;
+  els.logModal.classList.remove('hidden');
+  refreshLog();
+});
+
+els.model.addEventListener('change', async () => {
+  await api('/api/model', { method: 'PUT', body: { model: els.model.value } });
+});
+
+els.project.addEventListener('change', async () => {
+  await api('/api/selected-project', {
+    method: 'PUT',
+    body: { id: els.project.value || null },
+  });
+  refresh();
+});
+
+els.condaEnv.addEventListener('change', async () => {
+  await api('/api/conda-env', {
+    method: 'PUT',
+    body: { env: els.condaEnv.value || null },
+  });
+  refresh();
+});
+
+els.newProjectForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    await api('/api/projects', {
+      method: 'POST',
+      body: { name: els.projectName.value, path: els.projectPath.value },
+    });
+    els.projectName.value = '';
+    els.projectPath.value = '';
+    refresh();
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+els.projectsBtn.addEventListener('click', () => {
+  els.projectsModal.classList.remove('hidden');
+});
+els.projectsClose.addEventListener('click', () => {
+  els.projectsModal.classList.add('hidden');
+});
+els.projectsModal.addEventListener('click', (e) => {
+  if (e.target === els.projectsModal) els.projectsModal.classList.add('hidden');
+});
+
+els.projectsList.addEventListener('click', async (e) => {
+  const btn = e.target.closest('button[data-act="delete-project"]');
+  if (!btn) return;
+  if (!confirm('Delete this project?')) return;
+  await api(`/api/projects/${btn.dataset.id}`, { method: 'DELETE' });
+  refresh();
+});
+
+els.workBtn.addEventListener('click', async () => {
+  await api('/api/work', { method: 'POST' });
+  refresh();
+});
+
+els.stopBtn.addEventListener('click', async () => {
+  if (!confirm('Stop all running tasks?')) return;
+  await api('/api/stop', { method: 'POST' });
+  refresh();
+});
+
+els.tasks.addEventListener('click', (e) => {
+  const row = e.target.closest('.task-compact');
+  if (!row) return;
+  openEditor(row.dataset.id);
+});
+els.tasks.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const row = e.target.closest('.task-compact');
+  if (!row) return;
+  e.preventDefault();
+  openEditor(row.dataset.id);
+});
+
+els.newTicketBtn.addEventListener('click', () => {
+  closeEditor();
+  els.title.focus();
+});
+
+els.consoleClear.addEventListener('click', () => {
+  els.consoleBody.scrollTop = els.consoleBody.scrollHeight;
+});
+
+els.logClose.addEventListener('click', () => {
+  els.logModal.classList.add('hidden');
+  viewingLogId = null;
+});
+
+async function refreshLog() {
+  if (!viewingLogId) return;
+  try {
+    const res = await fetch(`/api/logs/${viewingLogId}`);
+    const text = await res.text();
+    const atBottom = els.logBody.scrollTop + els.logBody.clientHeight >= els.logBody.scrollHeight - 20;
+    els.logBody.textContent = text;
+    if (atBottom) els.logBody.scrollTop = els.logBody.scrollHeight;
+  } catch {}
+}
+
+async function refreshConsole() {
+  if (!editingTaskId) {
+    els.consoleTitle.textContent = 'no task selected';
+    els.consoleBody.textContent = 'Select a task above to view its Claude Code output.';
+    return;
+  }
+  const task = currentState.tasks.find((t) => t.id === editingTaskId);
+  if (!task) return;
+  els.consoleTitle.textContent = task.title;
+  if (!task.logFile) {
+    els.consoleBody.textContent = '(no output yet — task has not started)';
+    return;
+  }
+  try {
+    const res = await fetch(`/api/logs/${task.id}`);
+    if (!res.ok) {
+      els.consoleBody.textContent = '(log unavailable)';
+      return;
+    }
+    const text = await res.text();
+    const atBottom =
+      els.consoleBody.scrollTop + els.consoleBody.clientHeight >= els.consoleBody.scrollHeight - 20;
+    els.consoleBody.textContent = text || '(empty)';
+    if (atBottom) els.consoleBody.scrollTop = els.consoleBody.scrollHeight;
+  } catch {}
+}
+
+loadCondaEnvs();
+refresh();
+setInterval(refresh, 1500);
