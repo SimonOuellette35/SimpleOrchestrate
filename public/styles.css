@@ -47,7 +47,7 @@ button.danger:hover { background: #962e2e; }
 #status { font-size: 13px; color: #8a94a6; }
 main {
   display: grid;
-  grid-template-columns: 360px 1fr;
+  grid-template-columns: 440px 1fr;
   gap: 16px;
   padding: 16px 24px;
 }
