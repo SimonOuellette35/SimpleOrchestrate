@@ -283,7 +283,7 @@ function spawnTask(task) {
     '--permission-mode', 'bypassPermissions',
     '--output-format', 'stream-json',
     '--verbose',
-    task.prompt,
+    `The title of this task is "${task.title}". Here is what you need to do: ${task.prompt}`,
   ];
 
   let command, args;
@@ -297,6 +297,7 @@ function spawnTask(task) {
 
   const child = spawn(command, args, {
     cwd,
+    detached: true,
     env: { ...process.env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -540,10 +541,15 @@ app.post('/api/work', (req, res) => {
   res.json({ runningCount: runningProcs.size });
 });
 
+function killProc(child) {
+  try { process.kill(-child.pid, 'SIGTERM'); } catch {}
+  setTimeout(() => {
+    try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+  }, 3000);
+}
+
 app.post('/api/stop', (req, res) => {
-  for (const child of runningProcs.values()) {
-    try { child.kill('SIGTERM'); } catch {}
-  }
+  for (const child of runningProcs.values()) killProc(child);
   res.json({ ok: true });
 });
 
