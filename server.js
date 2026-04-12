@@ -46,6 +46,7 @@ function saveState() {
       startedAt: t.startedAt ?? null,
       finishedAt: t.finishedAt ?? null,
       logFile: t.logFile ?? null,
+      archived: t.archived ?? false,
     })),
   };
   fs.writeFileSync(DATA_FILE, JSON.stringify(snapshot, null, 2));
@@ -53,6 +54,22 @@ function saveState() {
 
 const state = loadState();
 const runningProcs = new Map();
+
+// Heal orphaned "running" tasks left over from a previous crash.
+// runningProcs is always empty at startup, so any task still marked running
+// has no live process behind it and must be reset.
+(function healOrphanedTasks() {
+  const orphans = state.tasks.filter((t) => t.status === 'running');
+  if (orphans.length === 0) return;
+  for (const t of orphans) {
+    t.status = 'pending';
+    t.startedAt = null;
+    t.finishedAt = null;
+    t.exitCode = null;
+  }
+  console.log(`[startup] Reset ${orphans.length} orphaned running task(s) to pending.`);
+  saveState();
+}());
 
 function findTask(id) {
   return state.tasks.find((t) => t.id === id);
@@ -201,10 +218,28 @@ function listCondaEnvs() {
 
 function isUnblocked(task) {
   if (task.status !== 'pending') return false;
+  if (task.archived) return false;
   return task.dependencies.every((depId) => {
     const dep = findTask(depId);
     return dep && dep.status === 'completed';
   });
+}
+
+// Returns the task itself plus all transitive dependents (tasks that depend on it).
+function collectDescendants(rootId) {
+  const result = [];
+  const visited = new Set();
+  function walk(id) {
+    if (visited.has(id)) return;
+    visited.add(id);
+    const t = findTask(id);
+    if (t) result.push(t);
+    for (const child of state.tasks) {
+      if (child.dependencies.includes(id)) walk(child.id);
+    }
+  }
+  walk(rootId);
+  return result;
 }
 
 function anyDependencyFailed(task) {
@@ -301,7 +336,7 @@ function spawnTask(task) {
 function tryDispatch() {
   // Mark tasks blocked if any dependency failed.
   for (const task of state.tasks) {
-    if (task.status === 'pending' && anyDependencyFailed(task)) {
+    if (task.status === 'pending' && !task.archived && anyDependencyFailed(task)) {
       task.status = 'blocked';
     }
   }
@@ -324,6 +359,7 @@ app.get('/api/state', (req, res) => {
     condaEnv: state.condaEnv,
     tasks: state.tasks,
     runningCount: runningProcs.size,
+    liveTaskIds: [...runningProcs.keys()],
   });
 });
 
@@ -426,16 +462,57 @@ app.put('/api/tasks/:id', (req, res) => {
   res.json(task);
 });
 
+app.put('/api/tasks/:id/status', (req, res) => {
+  const task = findTask(req.params.id);
+  if (!task) return res.status(404).json({ error: 'not found' });
+  const { status } = req.body || {};
+  const allowed = ['pending', 'completed', 'failed', 'blocked'];
+  if (!allowed.includes(status)) {
+    return res.status(400).json({ error: `status must be one of: ${allowed.join(', ')}` });
+  }
+  if (task.status === 'running' && runningProcs.has(task.id)) {
+    return res.status(409).json({ error: 'cannot change status of a task with an active process; stop it first' });
+  }
+  task.status = status;
+  if (status === 'pending') {
+    task.exitCode = null;
+    task.startedAt = null;
+    task.finishedAt = null;
+  }
+  saveState();
+  res.json(task);
+});
+
 app.post('/api/tasks/:id/reset', (req, res) => {
   const task = findTask(req.params.id);
   if (!task) return res.status(404).json({ error: 'not found' });
-  if (task.status === 'running') {
-    return res.status(409).json({ error: 'cannot reset running task' });
+  if (task.status === 'running' && runningProcs.has(task.id)) {
+    return res.status(409).json({ error: 'cannot reset a task with an active process; stop it first' });
   }
   task.status = 'pending';
   task.exitCode = null;
   task.startedAt = null;
   task.finishedAt = null;
+  saveState();
+  res.json(task);
+});
+
+app.post('/api/tasks/:id/archive', (req, res) => {
+  const task = findTask(req.params.id);
+  if (!task) return res.status(404).json({ error: 'not found' });
+  if (task.status === 'running' && runningProcs.has(task.id)) {
+    return res.status(409).json({ error: 'cannot archive a running task; stop it first' });
+  }
+  const affected = collectDescendants(task.id);
+  for (const t of affected) t.archived = true;
+  saveState();
+  res.json({ archived: affected.map((t) => t.id) });
+});
+
+app.post('/api/tasks/:id/unarchive', (req, res) => {
+  const task = findTask(req.params.id);
+  if (!task) return res.status(404).json({ error: 'not found' });
+  task.archived = false;
   saveState();
   res.json(task);
 });

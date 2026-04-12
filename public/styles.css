@@ -132,6 +132,10 @@ main {
 }
 .pane-header h2 { margin: 0; }
 .pane-header button { padding: 6px 12px; font-size: 13px; }
+.pane-header-actions { display: flex; gap: 8px; align-items: center; }
+#archive-filter-btn { color: #8a94a6; border-color: #2d3440; font-size: 12px; padding: 5px 10px; }
+#archive-filter-btn:hover { color: #e6e8eb; }
+#archive-filter-btn.active { color: #e6e8eb; border-color: #4a5262; background: #242b38; }
 form { display: flex; flex-direction: column; gap: 10px; }
 .deps-list {
   max-height: 140px;
@@ -167,6 +171,14 @@ form { display: flex; flex-direction: column; gap: 10px; }
 .project-row button { padding: 2px 8px; font-size: 14px; }
 
 .hidden { display: none !important; }
+.task-status-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.task-status-control label { margin: 0; }
+.task-status-control select { flex: 1; padding: 6px 8px; }
 .task-form-meta {
   font-size: 12px;
   color: #9aa3b3;
@@ -215,6 +227,8 @@ form { display: flex; flex-direction: column; gap: 10px; }
 }
 .task-compact:hover { background: #202734; border-color: #303846; }
 .task-compact.selected { border-color: #3a7bff; background: #1e2a42; }
+.task-compact.archived { opacity: 0.45; }
+.task-compact.archived:hover { opacity: 0.65; }
 .task-compact .task-title {
   font-weight: 600;
   flex: 1;
@@ -240,6 +254,7 @@ form { display: flex; flex-direction: column; gap: 10px; }
 .status-light.idle { background: #4a5262; }
 .status-light.completed { background: #2f7a3e; }
 .status-light.failed { background: #b23b3b; box-shadow: 0 0 4px rgba(178, 59, 59, 0.5); }
+.status-light.archived { background: #2d3440; }
 @keyframes pulse {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.45; transform: scale(0.82); }
@@ -277,6 +292,7 @@ form { display: flex; flex-direction: column; gap: 10px; }
 .badge.completed { background: #2f7a3e; color: #fff; }
 .badge.failed { background: #b23b3b; color: #fff; }
 .badge.blocked { background: #7a5a2f; color: #fff; }
+.badge.archived { background: #252a34; color: #5c6472; }
 .task-actions { display: flex; gap: 6px; }
 .task-actions button { padding: 4px 10px; font-size: 12px; }
 

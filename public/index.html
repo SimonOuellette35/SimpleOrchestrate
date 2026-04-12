@@ -43,11 +43,21 @@
         <textarea id="prompt" placeholder="Prompt for Claude Code…" rows="8" required></textarea>
         <label>Depends on:</label>
         <div id="deps-list" class="deps-list"></div>
+        <div id="task-status-control" class="task-status-control hidden">
+          <label for="task-status-select"><strong>Status:</strong></label>
+          <select id="task-status-select">
+            <option value="pending">pending</option>
+            <option value="completed">completed</option>
+            <option value="failed">failed</option>
+            <option value="blocked">blocked</option>
+          </select>
+        </div>
         <div id="task-form-meta" class="task-form-meta hidden"></div>
         <div class="task-form-actions">
           <button type="submit" id="task-submit" class="primary">Add task</button>
           <button type="button" id="task-cancel" class="hidden">Cancel</button>
           <button type="button" id="task-reset" class="hidden">Reset</button>
+          <button type="button" id="task-archive" class="hidden">Archive</button>
           <button type="button" id="task-log" class="hidden">View log</button>
           <button type="button" id="task-delete" class="danger hidden">Delete</button>
         </div>
@@ -57,7 +67,10 @@
     <section class="pane wide">
       <div class="pane-header">
         <h2>Tasks</h2>
-        <button id="new-ticket-btn" class="primary">+ New ticket</button>
+        <div class="pane-header-actions">
+          <button id="archive-filter-btn">☰ Show archived</button>
+          <button id="new-ticket-btn" class="primary">+ New ticket</button>
+        </div>
       </div>
       <div id="tasks"></div>
     </section>

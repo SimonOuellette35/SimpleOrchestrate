@@ -18,13 +18,17 @@ const els = {
   title: document.getElementById('title'),
   prompt: document.getElementById('prompt'),
   depsList: document.getElementById('deps-list'),
+  taskStatusControl: document.getElementById('task-status-control'),
+  taskStatusSelect: document.getElementById('task-status-select'),
   taskSubmit: document.getElementById('task-submit'),
   taskCancel: document.getElementById('task-cancel'),
   taskReset: document.getElementById('task-reset'),
+  taskArchive: document.getElementById('task-archive'),
   taskLog: document.getElementById('task-log'),
   taskDelete: document.getElementById('task-delete'),
   tasks: document.getElementById('tasks'),
   newTicketBtn: document.getElementById('new-ticket-btn'),
+  archiveFilterBtn: document.getElementById('archive-filter-btn'),
   consoleTitle: document.getElementById('console-title'),
   consoleBody: document.getElementById('console-body'),
   consoleClear: document.getElementById('console-clear'),
@@ -41,10 +45,12 @@ let currentState = {
   condaEnv: null,
   tasks: [],
   runningCount: 0,
+  liveTaskIds: [],
 };
 let condaEnvs = [];
 let viewingLogId = null;
 let editingTaskId = null;
+let showArchived = false;
 
 async function api(path, opts = {}) {
   const res = await fetch(path, {
@@ -65,20 +71,41 @@ async function refresh() {
     } else {
       renderMeta(editing);
       const isRunning = editing.status === 'running';
+      const isOrphaned = isRunning && !currentState.liveTaskIds.includes(editing.id);
       const isCompleted = editing.status === 'completed';
       const readOnly = isRunning || isCompleted;
       setEditorReadOnly(readOnly);
-      els.taskDelete.disabled = isRunning;
-      els.formHeading.textContent = isRunning
+      els.taskDelete.disabled = isRunning && !isOrphaned;
+      els.formHeading.textContent = isOrphaned
+        ? 'Task (orphaned — no live process)'
+        : isRunning
         ? 'Task (running — read only)'
         : isCompleted
         ? 'Task (completed — read only)'
         : 'Edit task';
+      const hasLiveProc2 = isRunning && !isOrphaned;
+      if (!hasLiveProc2 && document.activeElement !== els.taskStatusSelect) {
+        els.taskStatusControl.classList.remove('hidden');
+        els.taskStatusSelect.value = editing.status === 'running' ? 'pending' : editing.status;
+      } else if (hasLiveProc2) {
+        els.taskStatusControl.classList.add('hidden');
+      }
       if (editing.logFile) els.taskLog.classList.remove('hidden');
-      if (editing.status !== 'pending' && editing.status !== 'running') {
+      if (editing.status !== 'pending' && editing.status !== 'running' || isOrphaned) {
         els.taskReset.classList.remove('hidden');
+        els.taskReset.textContent = isOrphaned ? 'Force reset' : 'Reset';
       } else {
         els.taskReset.classList.add('hidden');
+      }
+      const hasLiveProc = isRunning && !isOrphaned;
+      if (editing.archived) {
+        els.taskArchive.classList.remove('hidden');
+        els.taskArchive.textContent = 'Unarchive';
+      } else if (!hasLiveProc) {
+        els.taskArchive.classList.remove('hidden');
+        els.taskArchive.textContent = 'Archive';
+      } else {
+        els.taskArchive.classList.add('hidden');
       }
     }
   }
@@ -157,7 +184,7 @@ function renderCondaSelect() {
 
 let lastDepsSignature = '';
 function renderDeps() {
-  const tasks = currentState.tasks;
+  const tasks = currentState.tasks.filter((t) => !t.archived);
   const signature = tasks.map((t) => `${t.id}:${t.title}:${t.status}`).join('|');
   if (signature === lastDepsSignature) return;
   const checkedBefore = new Set(
@@ -227,26 +254,33 @@ const LIGHT_LABELS = {
 };
 
 function renderTasks() {
-  const tasks = currentState.tasks;
+  const allTasks = currentState.tasks;
+  const tasks = showArchived ? allTasks : allTasks.filter((t) => !t.archived);
+  const archivedCount = allTasks.filter((t) => t.archived).length;
+  els.archiveFilterBtn.textContent = showArchived
+    ? '☰ Hide archived'
+    : `☰ Show archived${archivedCount ? ` (${archivedCount})` : ''}`;
+  els.archiveFilterBtn.classList.toggle('active', showArchived);
   if (tasks.length === 0) {
     els.tasks.innerHTML = '<p style="color:#5c6472">No tasks yet. Add one on the left.</p>';
     return;
   }
-  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const byId = new Map(allTasks.map((t) => [t.id, t]));
   const ordered = buildTaskTree(tasks);
   els.tasks.innerHTML = ordered
     .map(({ task: t, depth }) => {
-      const light = computeLight(t, byId);
-      const lightLabel = LIGHT_LABELS[light];
+      const light = t.archived ? 'archived' : computeLight(t, byId);
+      const lightLabel = t.archived ? 'archived' : LIGHT_LABELS[light];
       const arrow = depth > 0 ? '<div class="tree-arrow" aria-hidden="true">↳</div>' : '';
       const selected = t.id === editingTaskId ? ' selected' : '';
+      const archivedClass = t.archived ? ' archived' : '';
       return `
       <div class="task-row" style="--depth:${depth}">
         ${arrow}
-        <div class="task-compact${selected}" data-id="${t.id}" role="button" tabindex="0">
+        <div class="task-compact${selected}${archivedClass}" data-id="${t.id}" role="button" tabindex="0">
           <span class="status-light ${light}" title="${lightLabel}"></span>
           <span class="task-title">${escapeHtml(t.title)}</span>
-          <span class="badge ${t.status}">${t.status}</span>
+          ${t.archived ? '<span class="badge archived">archived</span>' : `<span class="badge ${t.status}">${t.status}</span>`}
         </div>
       </div>`;
     })
@@ -273,19 +307,42 @@ function openEditor(taskId) {
   els.taskDelete.classList.remove('hidden');
   if (task.logFile) els.taskLog.classList.remove('hidden');
   else els.taskLog.classList.add('hidden');
-  if (task.status !== 'pending' && task.status !== 'running') {
+  const isRunning = task.status === 'running';
+  const isOrphaned = isRunning && !currentState.liveTaskIds.includes(task.id);
+  const hasLiveProc = isRunning && !isOrphaned;
+  if (task.status !== 'pending' && task.status !== 'running' || isOrphaned) {
     els.taskReset.classList.remove('hidden');
+    els.taskReset.textContent = isOrphaned ? 'Force reset' : 'Reset';
   } else {
     els.taskReset.classList.add('hidden');
   }
-  const readOnly = task.status === 'running' || task.status === 'completed';
+  if (task.archived) {
+    els.taskArchive.classList.remove('hidden');
+    els.taskArchive.textContent = 'Unarchive';
+  } else if (!hasLiveProc) {
+    els.taskArchive.classList.remove('hidden');
+    els.taskArchive.textContent = 'Archive';
+  } else {
+    els.taskArchive.classList.add('hidden');
+  }
+  const readOnly = isRunning || task.status === 'completed';
   setEditorReadOnly(readOnly);
-  if (task.status === 'running') {
+  if (isOrphaned) {
+    els.formHeading.textContent = 'Task (orphaned — no live process)';
+  } else if (isRunning) {
     els.formHeading.textContent = 'Task (running — read only)';
   } else if (task.status === 'completed') {
     els.formHeading.textContent = 'Task (completed — read only)';
   }
-  els.taskDelete.disabled = task.status === 'running';
+  els.taskDelete.disabled = isRunning && !isOrphaned;
+
+  const hasLiveProc2 = isRunning && !isOrphaned;
+  if (!hasLiveProc2) {
+    els.taskStatusControl.classList.remove('hidden');
+    els.taskStatusSelect.value = task.status === 'running' ? 'pending' : task.status;
+  } else {
+    els.taskStatusControl.classList.add('hidden');
+  }
 
   lastDepsSignature = '';
   renderDeps();
@@ -319,6 +376,8 @@ function closeEditor() {
   els.taskDelete.classList.add('hidden');
   els.taskLog.classList.add('hidden');
   els.taskReset.classList.add('hidden');
+  els.taskArchive.classList.add('hidden');
+  els.taskStatusControl.classList.add('hidden');
   els.formMeta.classList.add('hidden');
   els.formMeta.innerHTML = '';
   lastDepsSignature = '';
@@ -333,7 +392,6 @@ function renderMeta(task) {
     .map((d) => byId.get(d)?.title || '?')
     .map(escapeHtml);
   const parts = [];
-  parts.push(`<div><strong>Status:</strong> ${escapeHtml(task.status)}</div>`);
   if (depNames.length) parts.push(`<div><strong>Depends on:</strong> ${depNames.join(', ')}</div>`);
   if (task.startedAt) parts.push(`<div><strong>Started:</strong> ${new Date(task.startedAt).toLocaleString()}</div>`);
   if (task.finishedAt) parts.push(`<div><strong>Finished:</strong> ${new Date(task.finishedAt).toLocaleString()}</div>`);
@@ -393,6 +451,41 @@ els.taskReset.addEventListener('click', async () => {
   } catch (err) {
     alert(err.message);
   }
+});
+
+els.taskArchive.addEventListener('click', async () => {
+  if (!editingTaskId) return;
+  const task = currentState.tasks.find((t) => t.id === editingTaskId);
+  if (!task) return;
+  const endpoint = task.archived ? 'unarchive' : 'archive';
+  try {
+    await api(`/api/tasks/${editingTaskId}/${endpoint}`, { method: 'POST' });
+    const id = editingTaskId;
+    await refresh();
+    openEditor(id);
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+els.taskStatusSelect.addEventListener('change', async () => {
+  if (!editingTaskId) return;
+  try {
+    await api(`/api/tasks/${editingTaskId}/status`, {
+      method: 'PUT',
+      body: { status: els.taskStatusSelect.value },
+    });
+    const id = editingTaskId;
+    await refresh();
+    openEditor(id);
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+els.archiveFilterBtn.addEventListener('click', () => {
+  showArchived = !showArchived;
+  renderTasks();
 });
 
 els.taskLog.addEventListener('click', () => {
