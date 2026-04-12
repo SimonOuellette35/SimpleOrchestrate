@@ -50,6 +50,15 @@ main {
   grid-template-columns: 440px 1fr;
   gap: 16px;
   padding: 16px 24px;
+  min-height: 0;
+  overflow: hidden;
+  flex: 1;
+}
+body {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
 }
 
 .console-pane {
@@ -61,6 +70,7 @@ main {
   display: flex;
   flex-direction: column;
   height: 320px;
+  flex-shrink: 0;
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
 }
 .console-header {
@@ -122,7 +132,12 @@ main {
   border: 1px solid #242932;
   border-radius: 8px;
   padding: 16px;
+  overflow-y: auto;
+  min-height: 0;
 }
+.pane::-webkit-scrollbar { width: 6px; }
+.pane::-webkit-scrollbar-track { background: transparent; }
+.pane::-webkit-scrollbar-thumb { background: #2d3440; border-radius: 4px; }
 .pane h2 { margin-top: 0; font-size: 15px; color: #9aa3b3; text-transform: uppercase; letter-spacing: 0.5px; }
 .pane-header {
   display: flex;
@@ -171,6 +186,15 @@ form { display: flex; flex-direction: column; gap: 10px; }
 .project-row button { padding: 2px 8px; font-size: 14px; }
 
 .hidden { display: none !important; }
+.inline-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: #9aa3b3;
+  cursor: pointer;
+}
+.inline-checkbox input[type=checkbox] { width: auto; margin: 0; cursor: pointer; }
 .task-status-control {
   display: flex;
   align-items: center;
@@ -252,6 +276,7 @@ form { display: flex; flex-direction: column; gap: 10px; }
 }
 .status-light.waiting { background: #e8b84a; box-shadow: 0 0 4px rgba(232, 184, 74, 0.5); }
 .status-light.idle { background: #4a5262; }
+.status-light.review { background: #a855f7; box-shadow: 0 0 4px rgba(168, 85, 247, 0.5); }
 .status-light.completed { background: #2f7a3e; }
 .status-light.failed { background: #b23b3b; box-shadow: 0 0 4px rgba(178, 59, 59, 0.5); }
 .status-light.archived { background: #2d3440; }
@@ -289,6 +314,7 @@ form { display: flex; flex-direction: column; gap: 10px; }
 }
 .badge.pending { background: #2d3440; color: #b4bcc9; }
 .badge.running { background: #3a7bff; color: #fff; }
+.badge.review { background: #a855f7; color: #fff; }
 .badge.completed { background: #2f7a3e; color: #fff; }
 .badge.failed { background: #b23b3b; color: #fff; }
 .badge.blocked { background: #7a5a2f; color: #fff; }

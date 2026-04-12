@@ -41,12 +41,17 @@
       <form id="task-form">
         <input type="text" id="title" placeholder="Title" required />
         <textarea id="prompt" placeholder="Prompt for Claude Code…" rows="8" required></textarea>
+        <label class="inline-checkbox">
+          <input type="checkbox" id="skip-review" />
+          Skip review (auto-complete on success)
+        </label>
         <label>Depends on:</label>
         <div id="deps-list" class="deps-list"></div>
         <div id="task-status-control" class="task-status-control hidden">
           <label for="task-status-select"><strong>Status:</strong></label>
           <select id="task-status-select">
             <option value="pending">pending</option>
+            <option value="review">review</option>
             <option value="completed">completed</option>
             <option value="failed">failed</option>
             <option value="blocked">blocked</option>

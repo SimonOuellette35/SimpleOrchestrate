@@ -46,6 +46,7 @@ function saveState() {
       startedAt: t.startedAt ?? null,
       finishedAt: t.finishedAt ?? null,
       logFile: t.logFile ?? null,
+      skipReview: t.skipReview ?? false,
       archived: t.archived ?? false,
     })),
   };
@@ -323,7 +324,7 @@ function spawnTask(task) {
     runningProcs.delete(task.id);
     task.exitCode = code;
     task.finishedAt = new Date().toISOString();
-    task.status = code === 0 ? 'completed' : 'failed';
+    task.status = code === 0 ? (task.skipReview ? 'completed' : 'review') : 'failed';
     logStream.write(`\n=== Finished: ${task.finishedAt} (exit ${code}) ===\n`);
     logStream.end();
     saveState();
@@ -426,7 +427,7 @@ app.put('/api/model', (req, res) => {
 });
 
 app.post('/api/tasks', (req, res) => {
-  const { title, prompt, dependencies } = req.body || {};
+  const { title, prompt, dependencies, skipReview } = req.body || {};
   if (!title || !prompt) {
     return res.status(400).json({ error: 'title and prompt required' });
   }
@@ -440,6 +441,7 @@ app.post('/api/tasks', (req, res) => {
     startedAt: null,
     finishedAt: null,
     logFile: null,
+    skipReview: !!skipReview,
   };
   state.tasks.push(task);
   saveState();
@@ -452,12 +454,13 @@ app.put('/api/tasks/:id', (req, res) => {
   if (task.status === 'running') {
     return res.status(409).json({ error: 'cannot edit running task' });
   }
-  const { title, prompt, dependencies } = req.body || {};
+  const { title, prompt, dependencies, skipReview } = req.body || {};
   if (title !== undefined) task.title = String(title).trim();
   if (prompt !== undefined) task.prompt = String(prompt);
   if (Array.isArray(dependencies)) {
     task.dependencies = dependencies.filter((d) => d !== task.id && findTask(d));
   }
+  if (skipReview !== undefined) task.skipReview = !!skipReview;
   saveState();
   res.json(task);
 });
@@ -466,7 +469,7 @@ app.put('/api/tasks/:id/status', (req, res) => {
   const task = findTask(req.params.id);
   if (!task) return res.status(404).json({ error: 'not found' });
   const { status } = req.body || {};
-  const allowed = ['pending', 'completed', 'failed', 'blocked'];
+  const allowed = ['pending', 'review', 'completed', 'failed', 'blocked'];
   if (!allowed.includes(status)) {
     return res.status(400).json({ error: `status must be one of: ${allowed.join(', ')}` });
   }

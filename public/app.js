@@ -17,6 +17,7 @@ const els = {
   formMeta: document.getElementById('task-form-meta'),
   title: document.getElementById('title'),
   prompt: document.getElementById('prompt'),
+  skipReview: document.getElementById('skip-review'),
   depsList: document.getElementById('deps-list'),
   taskStatusControl: document.getElementById('task-status-control'),
   taskStatusSelect: document.getElementById('task-status-select'),
@@ -73,13 +74,16 @@ async function refresh() {
       const isRunning = editing.status === 'running';
       const isOrphaned = isRunning && !currentState.liveTaskIds.includes(editing.id);
       const isCompleted = editing.status === 'completed';
-      const readOnly = isRunning || isCompleted;
+      const isReview = editing.status === 'review';
+      const readOnly = isRunning || isCompleted || isReview;
       setEditorReadOnly(readOnly);
       els.taskDelete.disabled = isRunning && !isOrphaned;
       els.formHeading.textContent = isOrphaned
         ? 'Task (orphaned — no live process)'
         : isRunning
         ? 'Task (running — read only)'
+        : isReview
+        ? 'Task (in review)'
         : isCompleted
         ? 'Task (completed — read only)'
         : 'Edit task';
@@ -235,6 +239,7 @@ function buildTaskTree(tasks) {
 
 function computeLight(task, byId) {
   if (task.status === 'running') return 'running';
+  if (task.status === 'review') return 'review';
   if (task.status === 'completed') return 'completed';
   if (task.status === 'failed') return 'failed';
   if (task.status === 'blocked') return 'failed';
@@ -249,6 +254,7 @@ const LIGHT_LABELS = {
   running: 'running',
   waiting: 'waiting on dependency',
   idle: 'idle — no agent running',
+  review: 'review — awaiting human approval',
   completed: 'completed',
   failed: 'failed',
 };
@@ -302,6 +308,7 @@ function openEditor(taskId) {
   els.formHeading.textContent = 'Edit task';
   els.title.value = task.title;
   els.prompt.value = task.prompt;
+  els.skipReview.checked = !!task.skipReview;
   els.taskSubmit.textContent = 'Save';
   els.taskCancel.classList.remove('hidden');
   els.taskDelete.classList.remove('hidden');
@@ -325,12 +332,14 @@ function openEditor(taskId) {
   } else {
     els.taskArchive.classList.add('hidden');
   }
-  const readOnly = isRunning || task.status === 'completed';
+  const readOnly = isRunning || task.status === 'completed' || task.status === 'review';
   setEditorReadOnly(readOnly);
   if (isOrphaned) {
     els.formHeading.textContent = 'Task (orphaned — no live process)';
   } else if (isRunning) {
     els.formHeading.textContent = 'Task (running — read only)';
+  } else if (task.status === 'review') {
+    els.formHeading.textContent = 'Task (in review)';
   } else if (task.status === 'completed') {
     els.formHeading.textContent = 'Task (completed — read only)';
   }
@@ -358,6 +367,7 @@ function openEditor(taskId) {
 function setEditorReadOnly(readOnly) {
   els.title.disabled = readOnly;
   els.prompt.disabled = readOnly;
+  els.skipReview.disabled = readOnly;
   els.taskSubmit.disabled = readOnly;
   els.taskDelete.disabled = readOnly;
   for (const cb of els.depsList.querySelectorAll('input[type=checkbox]')) {
@@ -370,6 +380,7 @@ function closeEditor() {
   els.formHeading.textContent = 'New task';
   els.title.value = '';
   els.prompt.value = '';
+  els.skipReview.checked = false;
   setEditorReadOnly(false);
   els.taskSubmit.textContent = 'Add task';
   els.taskCancel.classList.add('hidden');
@@ -409,6 +420,7 @@ els.form.addEventListener('submit', async (e) => {
     title: els.title.value,
     prompt: els.prompt.value,
     dependencies: deps,
+    skipReview: els.skipReview.checked,
   };
   try {
     if (editingTaskId) {
