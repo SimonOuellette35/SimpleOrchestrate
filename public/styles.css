@@ -195,6 +195,18 @@ form { display: flex; flex-direction: column; gap: 10px; }
   cursor: pointer;
 }
 .inline-checkbox input[type=checkbox] { width: auto; margin: 0; cursor: pointer; }
+.task-model-override {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  background: #1a1520;
+  border: 1px solid #3a2d50;
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+.task-model-override label { margin: 0; color: #c4a8e0; font-weight: 600; white-space: nowrap; }
+.task-model-override select { flex: 1; padding: 6px 8px; }
 .task-status-control {
   display: flex;
   align-items: center;

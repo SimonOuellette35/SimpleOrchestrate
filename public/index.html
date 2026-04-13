@@ -40,6 +40,10 @@
       <h2 id="task-form-heading">New task</h2>
       <form id="task-form">
         <input type="text" id="title" placeholder="Title" required />
+        <div id="task-model-override" class="task-model-override hidden">
+          <label for="task-model-select">Submit with stronger model?</label>
+          <select id="task-model-select"></select>
+        </div>
         <textarea id="prompt" placeholder="Prompt for Claude Code…" rows="8" required></textarea>
         <label class="inline-checkbox">
           <input type="checkbox" id="skip-review" />

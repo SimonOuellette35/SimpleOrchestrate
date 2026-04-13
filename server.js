@@ -48,6 +48,7 @@ function saveState() {
       logFile: t.logFile ?? null,
       skipReview: t.skipReview ?? false,
       archived: t.archived ?? false,
+      modelOverride: t.modelOverride ?? null,
     })),
   };
   fs.writeFileSync(DATA_FILE, JSON.stringify(snapshot, null, 2));
@@ -222,7 +223,7 @@ function isUnblocked(task) {
   if (task.archived) return false;
   return task.dependencies.every((depId) => {
     const dep = findTask(depId);
-    return dep && dep.status === 'completed';
+    return dep && (dep.status === 'completed' || dep.status === 'failed');
   });
 }
 
@@ -243,10 +244,10 @@ function collectDescendants(rootId) {
   return result;
 }
 
-function anyDependencyFailed(task) {
+function anyDependencyBlocked(task) {
   return task.dependencies.some((depId) => {
     const dep = findTask(depId);
-    return dep && (dep.status === 'failed' || dep.status === 'blocked');
+    return dep && dep.status === 'blocked';
   });
 }
 
@@ -258,11 +259,12 @@ function spawnTask(task) {
   task.startedAt = new Date().toISOString();
   task.exitCode = null;
 
+  const effectiveModel = task.modelOverride || state.model;
   const logFile = path.join(LOG_DIR, `${task.id}.log`);
   task.logFile = path.basename(logFile);
   const logStream = fs.createWriteStream(logFile, { flags: 'w' });
   logStream.write(`=== Task: ${task.title} ===\n`);
-  logStream.write(`=== Model: ${state.model} ===\n`);
+  logStream.write(`=== Model: ${effectiveModel}${task.modelOverride ? ' (override)' : ''} ===\n`);
   logStream.write(`=== Project: ${project ? project.name + ' (' + cwd + ')' : '(none)'} ===\n`);
   logStream.write(`=== Conda env: ${state.condaEnv || '(none)'} ===\n`);
   logStream.write(`=== Started: ${task.startedAt} ===\n\n`);
@@ -276,10 +278,9 @@ function spawnTask(task) {
     saveState();
     return;
   }
-
   const claudeArgs = [
     '-p',
-    '--model', state.model,
+    '--model', effectiveModel,
     '--permission-mode', 'bypassPermissions',
     '--output-format', 'stream-json',
     '--verbose',
@@ -338,7 +339,7 @@ function spawnTask(task) {
 function tryDispatch() {
   // Mark tasks blocked if any dependency failed.
   for (const task of state.tasks) {
-    if (task.status === 'pending' && !task.archived && anyDependencyFailed(task)) {
+    if (task.status === 'pending' && !task.archived && anyDependencyBlocked(task)) {
       task.status = 'blocked';
     }
   }
@@ -428,7 +429,7 @@ app.put('/api/model', (req, res) => {
 });
 
 app.post('/api/tasks', (req, res) => {
-  const { title, prompt, dependencies, skipReview } = req.body || {};
+  const { title, prompt, dependencies, skipReview, modelOverride } = req.body || {};
   if (!title || !prompt) {
     return res.status(400).json({ error: 'title and prompt required' });
   }
@@ -443,6 +444,7 @@ app.post('/api/tasks', (req, res) => {
     finishedAt: null,
     logFile: null,
     skipReview: !!skipReview,
+    modelOverride: modelOverride ? String(modelOverride).trim() : null,
   };
   state.tasks.push(task);
   saveState();

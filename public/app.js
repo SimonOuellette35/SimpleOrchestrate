@@ -21,6 +21,8 @@ const els = {
   depsList: document.getElementById('deps-list'),
   taskStatusControl: document.getElementById('task-status-control'),
   taskStatusSelect: document.getElementById('task-status-select'),
+  taskModelOverride: document.getElementById('task-model-override'),
+  taskModelSelect: document.getElementById('task-model-select'),
   taskSubmit: document.getElementById('task-submit'),
   taskCancel: document.getElementById('task-cancel'),
   taskReset: document.getElementById('task-reset'),
@@ -52,6 +54,7 @@ let condaEnvs = [];
 let viewingLogId = null;
 let editingTaskId = null;
 let showArchived = false;
+let retryContext = null;
 
 async function api(path, opts = {}) {
   const res = await fetch(path, {
@@ -245,7 +248,7 @@ function computeLight(task, byId) {
   if (task.status === 'blocked') return 'failed';
   const depsUnmet = task.dependencies.some((d) => {
     const dep = byId.get(d);
-    return !dep || dep.status !== 'completed';
+    return !dep || (dep.status !== 'completed' && dep.status !== 'failed');
   });
   return depsUnmet ? 'waiting' : 'idle';
 }
@@ -377,10 +380,12 @@ function setEditorReadOnly(readOnly) {
 
 function closeEditor() {
   editingTaskId = null;
+  retryContext = null;
   els.formHeading.textContent = 'New task';
   els.title.value = '';
   els.prompt.value = '';
   els.skipReview.checked = false;
+  els.taskModelOverride.classList.add('hidden');
   setEditorReadOnly(false);
   els.taskSubmit.textContent = 'Add task';
   els.taskCancel.classList.add('hidden');
@@ -416,11 +421,26 @@ function renderMeta(task) {
 els.form.addEventListener('submit', async (e) => {
   e.preventDefault();
   const deps = [...els.depsList.querySelectorAll('input:checked')].map((i) => i.value);
+
+  let prompt = els.prompt.value;
+  if (!editingTaskId && retryContext) {
+    const lines = prompt.split('\n');
+    let i = 0;
+    while (i < lines.length && lines[i].startsWith('> ')) i++;
+    const feedback = lines.slice(i).join('\n').trim();
+    prompt = `In a previous task titled "${retryContext.title}" I asked you to implement the following: "${retryContext.prompt}". But you did not successfully complete what I asked. Here is my feedback about what you did: ${feedback}. Review and implement the task correctly this time.`;
+    retryContext = null;
+  }
+
+  const modelOverride = !editingTaskId && !els.taskModelOverride.classList.contains('hidden')
+    ? els.taskModelSelect.value
+    : undefined;
   const body = {
     title: els.title.value,
-    prompt: els.prompt.value,
+    prompt,
     dependencies: deps,
     skipReview: els.skipReview.checked,
+    ...(modelOverride && { modelOverride }),
   };
   try {
     if (editingTaskId) {
@@ -482,14 +502,41 @@ els.taskArchive.addEventListener('click', async () => {
 
 els.taskStatusSelect.addEventListener('change', async () => {
   if (!editingTaskId) return;
+  const newStatus = els.taskStatusSelect.value;
+  const failedTask = newStatus === 'failed'
+    ? currentState.tasks.find((t) => t.id === editingTaskId)
+    : null;
   try {
     await api(`/api/tasks/${editingTaskId}/status`, {
       method: 'PUT',
-      body: { status: els.taskStatusSelect.value },
+      body: { status: newStatus },
     });
-    const id = editingTaskId;
-    await refresh();
-    openEditor(id);
+    if (failedTask) {
+      const failedId = failedTask.id;
+      closeEditor();
+      retryContext = { id: failedId, title: failedTask.title, prompt: failedTask.prompt };
+      els.title.value = `${failedTask.title} -- fix needed`;
+      const quoted = failedTask.prompt.split('\n').map((l) => `> ${l}`).join('\n');
+      els.prompt.value = quoted + '\n\n';
+      // Populate and show model override dropdown
+      const globalOpts = [...document.getElementById('model').options];
+      els.taskModelSelect.innerHTML = globalOpts
+        .map((o) => `<option value="${o.value}"${o.value === currentState.model ? ' selected' : ''}>${o.textContent}</option>`)
+        .join('');
+      els.taskModelOverride.classList.remove('hidden');
+      await refresh();
+      // Check only the failed task as dependency
+      for (const cb of els.depsList.querySelectorAll('input[type=checkbox]')) {
+        cb.checked = cb.value === failedId;
+      }
+      els.prompt.focus();
+      els.prompt.selectionStart = els.prompt.value.length;
+      els.prompt.selectionEnd = els.prompt.value.length;
+    } else {
+      const id = editingTaskId;
+      await refresh();
+      openEditor(id);
+    }
   } catch (err) {
     alert(err.message);
   }
