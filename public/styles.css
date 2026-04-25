@@ -195,6 +195,22 @@ form { display: flex; flex-direction: column; gap: 10px; }
   cursor: pointer;
 }
 .inline-checkbox input[type=checkbox] { width: auto; margin: 0; cursor: pointer; }
+.task-schedule-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  color: #9aa3b3;
+}
+.task-schedule-wrap input[type=datetime-local] {
+  max-width: 20rem;
+  padding: 6px 8px;
+  background: #1a1f2a;
+  border: 1px solid #2f3642;
+  border-radius: 6px;
+  color: #c8d0dc;
+  font: inherit;
+}
 .task-model-override {
   display: flex;
   align-items: center;
@@ -287,6 +303,7 @@ form { display: flex; flex-direction: column; gap: 10px; }
   animation: pulse 1.2s ease-in-out infinite;
 }
 .status-light.waiting { background: #e8b84a; box-shadow: 0 0 4px rgba(232, 184, 74, 0.5); }
+.status-light.scheduled { background: #2d7a9c; box-shadow: 0 0 4px rgba(45, 122, 156, 0.45); }
 .status-light.idle { background: #4a5262; }
 .status-light.review { background: #a855f7; box-shadow: 0 0 4px rgba(168, 85, 247, 0.5); }
 .status-light.completed { background: #2f7a3e; }

@@ -31,6 +31,8 @@ const els = {
   taskDelete: document.getElementById('task-delete'),
   tasks: document.getElementById('tasks'),
   newTicketBtn: document.getElementById('new-ticket-btn'),
+  taskScheduleWrap: document.getElementById('task-schedule-wrap'),
+  taskSchedule: document.getElementById('task-schedule'),
   archiveFilterBtn: document.getElementById('archive-filter-btn'),
   consoleTitle: document.getElementById('console-title'),
   consoleBody: document.getElementById('console-body'),
@@ -68,6 +70,18 @@ async function api(path, opts = {}) {
 
 async function refresh() {
   currentState = await api('/api/state');
+  // Rebuilding the task list and header <select>s closes the native datetime-local
+  // popover in Chromium when the user is still picking. Pause heavy DOM work.
+  if (document.activeElement === els.taskSchedule) {
+    els.status.textContent = `${currentState.runningCount} running · ${currentState.tasks.length} total`;
+    if (editingTaskId) {
+      const editing = currentState.tasks.find((t) => t.id === editingTaskId);
+      if (!editing) closeEditor();
+    }
+    if (viewingLogId) refreshLog();
+    refreshConsole();
+    return;
+  }
   if (editingTaskId) {
     const editing = currentState.tasks.find((t) => t.id === editingTaskId);
     if (!editing) {
@@ -250,17 +264,99 @@ function computeLight(task, byId) {
     const dep = byId.get(d);
     return !dep || (dep.status !== 'completed' && dep.status !== 'failed');
   });
-  return depsUnmet ? 'waiting' : 'idle';
+  if (depsUnmet) return 'waiting';
+  if (task.status === 'pending' && task.scheduledFor) {
+    const t = new Date(task.scheduledFor).getTime();
+    if (!Number.isNaN(t) && t > Date.now()) return 'scheduled';
+  }
+  return 'idle';
 }
 
 const LIGHT_LABELS = {
   running: 'running',
   waiting: 'waiting on dependency',
-  idle: 'idle — no agent running',
+  scheduled: 'scheduled — starts at set time (budget / clock)',
+  idle: 'ready — press Work to start (no auto-start without a schedule)',
   review: 'review — awaiting human approval',
   completed: 'completed',
   failed: 'failed',
 };
+
+function isoToLocalDatetimeValue(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(
+    d.getMinutes()
+  )}`;
+}
+
+/** @returns {null | { atMs: number, atIso: string }} */
+function parseLocalScheduleFromForm() {
+  const v = String(els.taskSchedule.value).trim();
+  if (!v) return null;
+  // Primary: decompose the value so the instant is the user's local wall time.
+  // Optional single-digit month/day (some UAs): e.g. 2026-2-5T9:5
+  const m = v.match(
+    /^(\d{4})-(\d{1,2})-(\d{1,2})T(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?(?:\.\d+)?$/
+  );
+  if (m) {
+    const y = parseInt(m[1], 10);
+    const mo = parseInt(m[2], 10) - 1;
+    const d = parseInt(m[3], 10);
+    const h = parseInt(m[4], 10);
+    const min = parseInt(m[5], 10);
+    const sec = m[6] != null ? parseInt(m[6], 10) : 0;
+    const at = new Date(y, mo, d, h, min, sec, 0);
+    if (!Number.isNaN(at.getTime())) {
+      return { atMs: at.getTime(), atIso: at.toISOString() };
+    }
+  }
+  // Same-tab fallback: the browser's own value string for this <input> must parse
+  // as local in this engine (handles odd padding we didn't catch).
+  const parsed = new Date(v);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return { atMs: parsed.getTime(), atIso: parsed.toISOString() };
+}
+
+// Pending edits (including future start time) only exist in the form until Save;
+// if you select another task first, the server still has no schedule → it runs
+// immediately. Auto-save the open pending task when leaving the editor.
+async function savePendingTaskEditBeforeLeave() {
+  if (!editingTaskId) return true;
+  const task = currentState.tasks.find((t) => t.id === editingTaskId);
+  if (!task || task.status !== 'pending' || task.archived) return true;
+  const schedRaw = String(els.taskSchedule.value).trim();
+  const sched = parseLocalScheduleFromForm();
+  if (schedRaw && !sched) {
+    alert(
+      'The scheduled start time could not be read. Fix or clear the time field, then try again.'
+    );
+    return false;
+  }
+  const deps = [...els.depsList.querySelectorAll('input:checked')].map((i) => i.value);
+  const body = {
+    title: els.title.value,
+    prompt: els.prompt.value,
+    dependencies: deps,
+    skipReview: !!els.skipReview.checked,
+  };
+  if (sched) {
+    body.scheduledFor = sched.atIso;
+    body.scheduledForMs = Number(sched.atMs);
+  } else {
+    body.scheduledFor = null;
+  }
+  try {
+    await api(`/api/tasks/${editingTaskId}`, { method: 'PUT', body });
+    await refresh();
+    return true;
+  } catch (e) {
+    alert(e.message);
+    return false;
+  }
+}
 
 function renderTasks() {
   const allTasks = currentState.tasks;
@@ -304,9 +400,15 @@ function escapeHtml(s) {
     .replace(/"/g, '&quot;');
 }
 
-function openEditor(taskId) {
+async function openEditor(taskId, opts = {}) {
+  const force = opts.force === true;
   const task = currentState.tasks.find((t) => t.id === taskId);
   if (!task) return;
+  if (editingTaskId === taskId && !force) return;
+  if (editingTaskId && editingTaskId !== taskId) {
+    const ok = await savePendingTaskEditBeforeLeave();
+    if (!ok) return;
+  }
   editingTaskId = taskId;
   els.formHeading.textContent = 'Edit task';
   els.title.value = task.title;
@@ -346,6 +448,12 @@ function openEditor(taskId) {
   } else if (task.status === 'completed') {
     els.formHeading.textContent = 'Task (completed — read only)';
   }
+  if (task.status === 'pending' && !readOnly) {
+    els.taskScheduleWrap.classList.remove('hidden');
+    els.taskSchedule.value = isoToLocalDatetimeValue(task.scheduledFor);
+  } else {
+    els.taskScheduleWrap.classList.add('hidden');
+  }
   els.taskDelete.disabled = isRunning && !isOrphaned;
 
   const hasLiveProc2 = isRunning && !isOrphaned;
@@ -373,6 +481,7 @@ function setEditorReadOnly(readOnly) {
   els.skipReview.disabled = readOnly;
   els.taskSubmit.disabled = readOnly;
   els.taskDelete.disabled = readOnly;
+  els.taskSchedule.disabled = readOnly;
   for (const cb of els.depsList.querySelectorAll('input[type=checkbox]')) {
     if (cb.value !== editingTaskId) cb.disabled = readOnly;
   }
@@ -396,6 +505,9 @@ function closeEditor() {
   els.taskStatusControl.classList.add('hidden');
   els.formMeta.classList.add('hidden');
   els.formMeta.innerHTML = '';
+  els.taskSchedule.value = '';
+  els.taskScheduleWrap.classList.remove('hidden');
+  els.taskSchedule.disabled = false;
   lastDepsSignature = '';
   renderDeps();
   renderTasks();
@@ -411,6 +523,18 @@ function renderMeta(task) {
   if (depNames.length) parts.push(`<div><strong>Depends on:</strong> ${depNames.join(', ')}</div>`);
   if (task.startedAt) parts.push(`<div><strong>Started:</strong> ${new Date(task.startedAt).toLocaleString()}</div>`);
   if (task.finishedAt) parts.push(`<div><strong>Finished:</strong> ${new Date(task.finishedAt).toLocaleString()}</div>`);
+  if (task.scheduledFor && task.status === 'pending') {
+    const at = new Date(task.scheduledFor);
+    const due = at.getTime() > Date.now() ? ' (not started yet)' : ' (due — will auto-start on next check)';
+    parts.push(
+      `<div><strong>Scheduled start:</strong> ${at.toLocaleString()}${escapeHtml(due)}</div>`
+    );
+  }
+  if (task.status === 'pending' && !task.scheduledFor) {
+    parts.push(
+      '<div>Will not auto-start. Press <strong>Work</strong> to run, or set a <strong>Start at</strong> time for automatic start.</div>'
+    );
+  }
   if (task.exitCode !== null && task.exitCode !== undefined) {
     parts.push(`<div><strong>Exit code:</strong> ${task.exitCode}</div>`);
   }
@@ -420,6 +544,14 @@ function renderMeta(task) {
 
 els.form.addEventListener('submit', async (e) => {
   e.preventDefault();
+  const schedRaw = String(els.taskSchedule.value).trim();
+  const sched = parseLocalScheduleFromForm();
+  if (schedRaw && !sched) {
+    alert(
+      'The scheduled start time could not be read. Set a full date and time, or clear the field.'
+    );
+    return;
+  }
   const deps = [...els.depsList.querySelectorAll('input:checked')].map((i) => i.value);
 
   let prompt = els.prompt.value;
@@ -442,6 +574,24 @@ els.form.addEventListener('submit', async (e) => {
     skipReview: els.skipReview.checked,
     ...(modelOverride && { modelOverride }),
   };
+  if (!editingTaskId) {
+    if (sched) {
+      body.scheduledFor = sched.atIso;
+      body.scheduledForMs = Number(sched.atMs);
+    } else {
+      body.scheduledFor = null;
+    }
+  } else {
+    const ed = currentState.tasks.find((t) => t.id === editingTaskId);
+    if (ed && ed.status === 'pending') {
+      if (sched) {
+        body.scheduledFor = sched.atIso;
+        body.scheduledForMs = Number(sched.atMs);
+      } else {
+        body.scheduledFor = null;
+      }
+    }
+  }
   try {
     if (editingTaskId) {
       await api(`/api/tasks/${editingTaskId}`, { method: 'PUT', body });
@@ -479,7 +629,7 @@ els.taskReset.addEventListener('click', async () => {
     await api(`/api/tasks/${editingTaskId}/reset`, { method: 'POST' });
     const id = editingTaskId;
     await refresh();
-    openEditor(id);
+    await openEditor(id, { force: true });
   } catch (err) {
     alert(err.message);
   }
@@ -494,7 +644,7 @@ els.taskArchive.addEventListener('click', async () => {
     await api(`/api/tasks/${editingTaskId}/${endpoint}`, { method: 'POST' });
     const id = editingTaskId;
     await refresh();
-    openEditor(id);
+    await openEditor(id, { force: true });
   } catch (err) {
     alert(err.message);
   }
@@ -535,7 +685,7 @@ els.taskStatusSelect.addEventListener('change', async () => {
     } else {
       const id = editingTaskId;
       await refresh();
-      openEditor(id);
+      await openEditor(id, { force: true });
     }
   } catch (err) {
     alert(err.message);
@@ -624,17 +774,19 @@ els.stopBtn.addEventListener('click', async () => {
 els.tasks.addEventListener('click', (e) => {
   const row = e.target.closest('.task-compact');
   if (!row) return;
-  openEditor(row.dataset.id);
+  void openEditor(row.dataset.id);
 });
 els.tasks.addEventListener('keydown', (e) => {
   if (e.key !== 'Enter' && e.key !== ' ') return;
   const row = e.target.closest('.task-compact');
   if (!row) return;
   e.preventDefault();
-  openEditor(row.dataset.id);
+  void openEditor(row.dataset.id);
 });
 
-els.newTicketBtn.addEventListener('click', () => {
+els.newTicketBtn.addEventListener('click', async () => {
+  const ok = await savePendingTaskEditBeforeLeave();
+  if (!ok) return;
   closeEditor();
   els.title.focus();
 });
@@ -685,6 +837,13 @@ async function refreshConsole() {
     if (atBottom) els.consoleBody.scrollTop = els.consoleBody.scrollHeight;
   } catch {}
 }
+
+// Enter on datetime-local is treated like other single-line fields and submits
+// the form, often with an empty or partial value → task unscheduled and runs
+// immediately. Completion should use the picker UI; use the Add/Save button to submit.
+els.taskSchedule.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') e.preventDefault();
+});
 
 loadCondaEnvs();
 refresh();

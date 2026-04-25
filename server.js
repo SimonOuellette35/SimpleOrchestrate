@@ -24,7 +24,11 @@ function loadState() {
   if (!fs.existsSync(DATA_FILE)) return { ...defaultState };
   try {
     const parsed = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-    return { ...defaultState, ...parsed };
+    const out = { ...defaultState, ...parsed };
+    for (const t of out.tasks || []) {
+      delete t.onHold;
+    }
+    return out;
   } catch {
     return { ...defaultState };
   }
@@ -49,9 +53,34 @@ function saveState() {
       skipReview: t.skipReview ?? false,
       archived: t.archived ?? false,
       modelOverride: t.modelOverride ?? null,
+      scheduledFor: t.scheduledFor ?? null,
     })),
   };
   fs.writeFileSync(DATA_FILE, JSON.stringify(snapshot, null, 2));
+  scheduleWakeup();
+}
+
+let dispatchTimer = null;
+function scheduleWakeup() {
+  if (dispatchTimer) {
+    clearTimeout(dispatchTimer);
+    dispatchTimer = null;
+  }
+  const now = Date.now();
+  let next = null;
+  for (const t of state.tasks) {
+    if (t.status !== 'pending' || t.archived) continue;
+    if (!t.scheduledFor) continue;
+    const at = new Date(t.scheduledFor).getTime();
+    if (Number.isNaN(at) || at <= now) continue;
+    if (next == null || at < next) next = at;
+  }
+  if (next == null) return;
+  const delay = Math.max(0, Math.min(next - now, 2147483647));
+  dispatchTimer = setTimeout(() => {
+    dispatchTimer = null;
+    tryDispatch();
+  }, delay);
 }
 
 const state = loadState();
@@ -218,9 +247,22 @@ function listCondaEnvs() {
   }
 }
 
-function isUnblocked(task) {
+function isScheduleDue(task) {
+  if (!task.scheduledFor) return true;
+  const t = new Date(task.scheduledFor).getTime();
+  if (Number.isNaN(t)) return false; // do not autostart; fix schedule on the task
+  // Tiny slack: timer/clock jitter can make Date.now() slightly before the target ms.
+  return t <= Date.now() + 50;
+}
+
+/** manual = Work button: can start any eligible pending task. !manual = only tasks with a due schedule. */
+function isUnblocked(task, { manual = false } = {}) {
   if (task.status !== 'pending') return false;
   if (task.archived) return false;
+  if (!manual) {
+    if (!task.scheduledFor) return false;
+    if (!isScheduleDue(task)) return false;
+  }
   return task.dependencies.every((depId) => {
     const dep = findTask(depId);
     return dep && (dep.status === 'completed' || dep.status === 'failed');
@@ -252,9 +294,14 @@ function anyDependencyBlocked(task) {
 }
 
 function spawnTask(task) {
+  if (task.scheduledFor) {
+    const at = new Date(task.scheduledFor).getTime();
+    if (Number.isFinite(at) && at > Date.now() + 50) return;
+  }
   const project = getSelectedProject();
   const cwd = project ? expandPath(project.path) : null;
 
+  task.scheduledFor = null;
   task.status = 'running';
   task.startedAt = new Date().toISOString();
   task.exitCode = null;
@@ -336,16 +383,22 @@ function spawnTask(task) {
   saveState();
 }
 
-function tryDispatch() {
+function tryDispatch(options = {}) {
+  const { manual = false } = options;
   // Mark tasks blocked if any dependency failed.
   for (const task of state.tasks) {
     if (task.status === 'pending' && !task.archived && anyDependencyBlocked(task)) {
       task.status = 'blocked';
     }
   }
-  // Spawn all currently unblocked pending tasks in parallel.
   for (const task of state.tasks) {
-    if (isUnblocked(task)) spawnTask(task);
+    if (isUnblocked(task, { manual })) {
+      try {
+        spawnTask(task);
+      } catch (err) {
+        console.error('[tryDispatch] spawnTask failed for task', task.id, task.title, err);
+      }
+    }
   }
   saveState();
 }
@@ -428,11 +481,42 @@ app.put('/api/model', (req, res) => {
   res.json({ model: state.model });
 });
 
+function parseScheduledForInput(raw) {
+  if (raw == null || raw === '') return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+  const t = new Date(s).getTime();
+  if (Number.isNaN(t)) return { error: 'invalid scheduledFor' };
+  return { at: new Date(s).toISOString() };
+}
+
+function coerceScheduledForMs(v) {
+  if (v == null || v === '') return null;
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  const n = Number(String(v).trim());
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Client sends ms from Date#getTime(); string numbers must work (frameworks, proxies, etc.). */
+function resolveScheduledForFromRequest(body) {
+  if (!body || typeof body !== 'object') return null;
+  const { scheduledFor } = body;
+  const ms = coerceScheduledForMs(body.scheduledForMs);
+  if (ms != null) {
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return { error: 'invalid scheduledForMs' };
+    return { at: d.toISOString() };
+  }
+  return parseScheduledForInput(scheduledFor);
+}
+
 app.post('/api/tasks', (req, res) => {
   const { title, prompt, dependencies, skipReview, modelOverride } = req.body || {};
   if (!title || !prompt) {
     return res.status(400).json({ error: 'title and prompt required' });
   }
+  const when = resolveScheduledForFromRequest(req.body);
+  if (when && when.error) return res.status(400).json({ error: when.error });
   const task = {
     id: crypto.randomUUID(),
     title: String(title).trim(),
@@ -445,6 +529,7 @@ app.post('/api/tasks', (req, res) => {
     logFile: null,
     skipReview: !!skipReview,
     modelOverride: modelOverride ? String(modelOverride).trim() : null,
+    scheduledFor: when && when.at ? when.at : null,
   };
   state.tasks.push(task);
   saveState();
@@ -457,13 +542,21 @@ app.put('/api/tasks/:id', (req, res) => {
   if (task.status === 'running') {
     return res.status(409).json({ error: 'cannot edit running task' });
   }
-  const { title, prompt, dependencies, skipReview } = req.body || {};
+  const { title, prompt, dependencies, skipReview, scheduledFor, scheduledForMs } = req.body || {};
   if (title !== undefined) task.title = String(title).trim();
   if (prompt !== undefined) task.prompt = String(prompt);
   if (Array.isArray(dependencies)) {
     task.dependencies = dependencies.filter((d) => d !== task.id && findTask(d));
   }
   if (skipReview !== undefined) task.skipReview = !!skipReview;
+  if (scheduledFor !== undefined || scheduledForMs !== undefined) {
+    if (task.status !== 'pending') {
+      return res.status(400).json({ error: 'can only set schedule on pending tasks' });
+    }
+    const when = resolveScheduledForFromRequest({ scheduledFor, scheduledForMs });
+    if (when && when.error) return res.status(400).json({ error: when.error });
+    task.scheduledFor = when && when.at ? when.at : null;
+  }
   saveState();
   res.json(task);
 });
@@ -479,11 +572,14 @@ app.put('/api/tasks/:id/status', (req, res) => {
   if (task.status === 'running' && runningProcs.has(task.id)) {
     return res.status(409).json({ error: 'cannot change status of a task with an active process; stop it first' });
   }
+  const prev = task.status;
   task.status = status;
   if (status === 'pending') {
     task.exitCode = null;
     task.startedAt = null;
     task.finishedAt = null;
+  } else {
+    task.scheduledFor = null;
   }
   saveState();
   res.json(task);
@@ -539,7 +635,7 @@ app.delete('/api/tasks/:id', (req, res) => {
 });
 
 app.post('/api/work', (req, res) => {
-  tryDispatch();
+  tryDispatch({ manual: true });
   res.json({ runningCount: runningProcs.size });
 });
 
@@ -563,6 +659,14 @@ app.get('/api/logs/:id', (req, res) => {
   res.type('text/plain').send(fs.readFileSync(p, 'utf8'));
 });
 
+// Relying only on the next scheduleWakeup setTimeout is fragile (missed due edge,
+// no timer when every scheduled time is in the past but nothing spawned yet, etc.).
+// Polling also covers ambiguous client-side schedule times and recovery after errors.
+const DISPATCH_INTERVAL_MS = 20_000;
+let dispatchInterval = null;
 app.listen(PORT, () => {
   console.log(`SimpleOrchestrate listening on http://localhost:${PORT}`);
+  tryDispatch();
+  if (dispatchInterval) clearInterval(dispatchInterval);
+  dispatchInterval = setInterval(tryDispatch, DISPATCH_INTERVAL_MS);
 });

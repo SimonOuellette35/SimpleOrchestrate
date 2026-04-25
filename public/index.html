@@ -49,6 +49,10 @@
           <input type="checkbox" id="skip-review" />
           Skip review (auto-complete on success)
         </label>
+        <div id="task-schedule-wrap" class="task-schedule-wrap">
+          <label for="task-schedule">Start at (optional — e.g. when your AI budget resets; otherwise use <strong>Work</strong> to start)</label>
+          <input type="datetime-local" id="task-schedule" />
+        </div>
         <label>Depends on:</label>
         <div id="deps-list" class="deps-list"></div>
         <div id="task-status-control" class="task-status-control hidden">
