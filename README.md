@@ -37,7 +37,7 @@ Orchestrating this by hand means either running one task at a time, or firing of
 ## Installation
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/SimpleOrchestrate.git
+git clone https://github.com/SimonOuellette35/SimpleOrchestrate.git
 cd SimpleOrchestrate
 npm install
 npm start
