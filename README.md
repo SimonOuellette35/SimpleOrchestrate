@@ -19,12 +19,13 @@ Orchestrating this by hand means either running one task at a time, or firing of
 
 - **Task ticket UI** — create tasks with a title, prompt, and any number of dependencies on existing tasks.
 - **Dependency tree** — tasks are rendered as a tree, nesting each dependent under its parent with an arrow, so the flow is visible at a glance.
-- **Status lights** — every task row shows a colored light: running (pulsing blue), waiting on a dependency (yellow), idle (gray), completed (green), failed/blocked (red).
-- **Parallel dispatcher** — one **Work** button spawns all unblocked pending tasks in parallel. Completion triggers re-dispatch. **Stop all** sends SIGTERM to every running agent.
-- **Edit panel** — click any task to open it on the left. Edit title, prompt, or dependencies. Running and completed tasks are read-only; pending and failed tasks are fully editable.
+- **Status lights** — every task row shows a colored light: running, waiting on dependency, scheduled (**Start at** in the future), idle (ready for **Work**), review, completed, failed/blocked, archived — see **Task states** below.
+- **Parallel dispatcher** — one **Work** button spawns all unblocked **pending** tasks for the **currently selected project** in parallel. Completion triggers re-dispatch. **Stop all** sends SIGTERM to every running agent (all projects). Background scheduling still considers every project, so a due **Start at** time can start work even while you are viewing another project.
+- **Task scheduling (optional)** — for **new** tasks, you can set **Start at** to a local date and time. After dependencies are satisfied, the run starts automatically when that time is reached (no need to press Work). Leave it empty to keep the task pending until you press **Work** for that project. You can set or change the time only while the task is still **pending**.
+- **Edit panel** — click any task to open it on the left. Edit title, prompt, or dependencies. Running, completed, and in-review tasks are read-only; pending and failed tasks are fully editable.
 - **Live terminal console** — full-width terminal panel at the bottom of the page shows the selected task's Claude Code output in real time, parsed from `stream-json` into readable prose (assistant text, tool calls, tool results, final summary with duration and cost).
 - **Global model selector** — pick the Claude model once (Opus / Sonnet / Haiku or any custom model ID) and every spawned agent uses it.
-- **Projects** — register local folders as projects. The selected project is the working directory for every spawned Claude instance. Managed via a hamburger menu in the header.
+- **Projects** — register local folders as projects. The **ticket list and dependencies are per project**; when you change the project in the header, you see only that project’s tasks. The selected project is the working directory for agents spawned for those tasks. Managed via a hamburger menu in the header.
 - **Conda environments** — optional. If a conda env is selected, agents are spawned via `conda run -n <env> --no-capture-output claude ...` so they inherit the env's Python/tools.
 - **Persistence** — everything is stored in a local `data.json`. No database, no cloud.
 
@@ -52,9 +53,21 @@ Set `PORT=XXXX npm start` to use a different port.
 1. **Add a project** — click the `☰` button top-left and add the local folder you want the agents to work in.
 2. **Pick a model** — top of the header. All agents spawned from this page will use it.
 3. **Pick a conda env** (optional) — if your project needs one, select it from the dropdown.
-4. **Create tickets** — fill in title + prompt. If the task depends on others, tick them in the "Depends on" list. Click **Add task**.
-5. **Press Work** — top-right. Every task with no unsatisfied dependencies spawns immediately. As each one finishes, its dependents get picked up.
+4. **Create tickets** — fill in title + prompt. If the task depends on others, tick them in the "Depends on" list. Optionally set **Start at** to defer automatic start to a specific time; otherwise use **Add task** and run when ready.
+5. **Press Work** — top-right. Every **eligible pending task in the current project** with no unsatisfied dependencies spawns immediately. As each one finishes, its dependents get picked up.
 6. **Click a ticket** to open its editor and watch its output in the console panel at the bottom.
+
+### Review and follow-up tickets
+
+By default, when a run **succeeds** (exit code 0), the task moves to **review** so you can inspect the work in the log and console. If you enable **Skip review** when creating the task, a success goes straight to **completed** instead.
+
+**If the result is not what you wanted** (whether the run failed outright or it succeeded but the output is wrong):
+
+1. Open the task, then in **Status** choose **failed**.
+2. The UI switches to a **new follow-up ticket**: the title is pre-filled (e.g. with “-- fix needed”), the original prompt is quoted for context, and the failed task is pre-selected as a dependency.
+3. Type what went wrong in the **Prompt** field (your feedback to the next agent) and click **Add task** to submit the follow-up.
+
+The next run can then use that feedback, still ordered after the original task via the dependency.
 
 ### How an agent is spawned
 
@@ -78,19 +91,20 @@ conda run -n <env> --no-capture-output \
   "<your prompt>"
 ```
 
-The `cwd` is the selected project's path. `bypassPermissions` skips all tool-use confirmation prompts so the agent runs fully autonomously. `stream-json` output is parsed on the server into human-readable text and written to `logs/<task-id>.log`, which is what the UI console displays.
+The `cwd` is that task’s project directory (each ticket belongs to the project that was selected when you created it). `bypassPermissions` skips all tool-use confirmation prompts so the agent runs fully autonomously. `stream-json` output is parsed on the server into human-readable text and written to `logs/<task-id>.log`, which is what the UI console displays.
 
 ## Task states
 
 | State       | Meaning                                                                 |
 |-------------|-------------------------------------------------------------------------|
-| `pending`   | Waiting. Either the user hasn't pressed Work yet, or deps aren't done.  |
+| `pending`   | Waiting. Use **Work** (or a due **Start at** time) to start once deps are satisfied. Without a schedule, auto-start does not run the task. |
 | `running`   | A Claude Code agent is currently executing this task.                   |
-| `completed` | Agent exited with code 0. Dependents can now start.                     |
-| `failed`    | Agent exited non-zero.                                                  |
-| `blocked`   | One of this task's dependencies failed, so this task will never run until it's reset and the dep is fixed. |
+| `review`    | Agent exited 0; awaiting your approval. Mark **completed** if satisfied, or set **failed** to open a follow-up ticket (see above). If **Skip review** was set, this state is skipped. |
+| `completed` | You accepted the work, or the task was marked complete. Dependents can proceed. |
+| `failed`    | Marked after a non-zero exit, or you set **failed** from review. Use **Status → failed** on a finished task to spawn a follow-up with feedback. |
+| `blocked`   | One of this task's dependencies failed, so this task will not run until you reset and fix the dependency chain. |
 
-The status light next to each title maps directly to the above, except it also distinguishes `pending-with-unmet-deps` (yellow, "waiting on dependency") from `pending-with-met-deps` (gray, "idle — no agent running").
+The status light next to each title maps to the above, and for **pending** tasks it also distinguishes **waiting on dependency** (yellow), **scheduled** (teal, future **Start at**), **idle** (gray, ready for **Work**), plus **review** (purple) after a successful run when review is enabled.
 
 ## Architecture
 
@@ -101,7 +115,7 @@ SimpleOrchestrate/
 │   ├── index.html     UI shell
 │   ├── app.js         Frontend logic (polling-based)
 │   └── styles.css
-├── data.json          Persisted state (tasks, projects, model, conda env)
+├── data.json          Persisted state (tasks scoped per project, projects, model, conda env)
 └── logs/<id>.log      Per-task rendered conversation logs
 ```
 

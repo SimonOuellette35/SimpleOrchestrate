@@ -28,6 +28,12 @@ function loadState() {
     for (const t of out.tasks || []) {
       delete t.onHold;
     }
+    // Migrate: tasks were global; attach legacy rows to a default project.
+    for (const t of out.tasks || []) {
+      if (t.projectId == null) {
+        t.projectId = out.selectedProjectId ?? out.projects?.[0]?.id ?? null;
+      }
+    }
     return out;
   } catch {
     return { ...defaultState };
@@ -42,6 +48,7 @@ function saveState() {
     condaEnv: state.condaEnv,
     tasks: state.tasks.map((t) => ({
       id: t.id,
+      projectId: t.projectId ?? null,
       title: t.title,
       prompt: t.prompt,
       dependencies: t.dependencies,
@@ -112,6 +119,18 @@ function findProject(id) {
 
 function getSelectedProject() {
   return state.selectedProjectId ? findProject(state.selectedProjectId) : null;
+}
+
+function projectKey(id) {
+  return id == null || id === '' ? null : id;
+}
+
+function sameProject(a, b) {
+  return projectKey(a) === projectKey(b);
+}
+
+function getTaskProject(task) {
+  return task && task.projectId ? findProject(task.projectId) : null;
 }
 
 function expandPath(p) {
@@ -298,7 +317,7 @@ function spawnTask(task) {
     const at = new Date(task.scheduledFor).getTime();
     if (Number.isFinite(at) && at > Date.now() + 50) return;
   }
-  const project = getSelectedProject();
+  const project = getTaskProject(task);
   const cwd = project ? expandPath(project.path) : null;
 
   task.scheduledFor = null;
@@ -365,26 +384,36 @@ function spawnTask(task) {
   });
   child.stderr.on('data', (chunk) => logStream.write(`[stderr] ${chunk}`));
 
-  child.on('error', (err) => {
-    logStream.write(`\n=== Spawn error: ${err.message} ===\n`);
-  });
-
-  child.on('close', (code) => {
+  let finalized = false;
+  function finalizeOnce(code) {
+    if (finalized) return;
+    finalized = true;
     runningProcs.delete(task.id);
-    task.exitCode = code;
+    const n = code == null ? -1 : code;
+    task.exitCode = n;
     task.finishedAt = new Date().toISOString();
-    task.status = code === 0 ? (task.skipReview ? 'completed' : 'review') : 'failed';
-    logStream.write(`\n=== Finished: ${task.finishedAt} (exit ${code}) ===\n`);
+    task.status = n === 0 ? (task.skipReview ? 'completed' : 'review') : 'failed';
+    logStream.write(`\n=== Finished: ${task.finishedAt} (exit ${n}) ===\n`);
+    rl.close();
     logStream.end();
     saveState();
     tryDispatch();
+  }
+
+  // Prefer 'exit' for state: the process is done and billing is over, while 'close'
+  // can lag or never fire if stdio teardown + readline interact badly.
+  child.on('error', (err) => {
+    logStream.write(`\n=== Spawn error: ${err.message} ===\n`);
+    finalizeOnce(-1);
   });
+  child.on('exit', (code) => finalizeOnce(code));
+  child.on('close', (code) => finalizeOnce(code));
 
   saveState();
 }
 
 function tryDispatch(options = {}) {
-  const { manual = false } = options;
+  const { manual = false, onlyProjectId = undefined } = options;
   // Mark tasks blocked if any dependency failed.
   for (const task of state.tasks) {
     if (task.status === 'pending' && !task.archived && anyDependencyBlocked(task)) {
@@ -392,6 +421,9 @@ function tryDispatch(options = {}) {
     }
   }
   for (const task of state.tasks) {
+    if (onlyProjectId !== undefined && !sameProject(task.projectId, onlyProjectId)) {
+      continue;
+    }
     if (isUnblocked(task, { manual })) {
       try {
         spawnTask(task);
@@ -408,14 +440,20 @@ app.use(express.json({ limit: '2mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 app.get('/api/state', (req, res) => {
+  const sp = state.selectedProjectId;
+  const visibleTasks = state.tasks.filter((t) => sameProject(t.projectId, sp));
+  const liveInProject = [...runningProcs.keys()].filter((id) => {
+    const t = findTask(id);
+    return t && sameProject(t.projectId, sp);
+  });
   res.json({
     model: state.model,
     projects: state.projects,
     selectedProjectId: state.selectedProjectId,
     condaEnv: state.condaEnv,
-    tasks: state.tasks,
-    runningCount: runningProcs.size,
-    liveTaskIds: [...runningProcs.keys()],
+    tasks: visibleTasks,
+    runningCount: liveInProject.length,
+    liveTaskIds: liveInProject,
   });
 });
 
@@ -447,6 +485,16 @@ app.delete('/api/projects/:id', (req, res) => {
   const idx = state.projects.findIndex((p) => p.id === req.params.id);
   if (idx === -1) return res.status(404).json({ error: 'not found' });
   const [removed] = state.projects.splice(idx, 1);
+  for (const t of state.tasks) {
+    if (sameProject(t.projectId, removed.id) && t.status === 'running' && runningProcs.has(t.id)) {
+      killProc(runningProcs.get(t.id));
+      runningProcs.delete(t.id);
+    }
+  }
+  state.tasks = state.tasks.filter((t) => !sameProject(t.projectId, removed.id));
+  for (const t of state.tasks) {
+    t.dependencies = t.dependencies.filter((d) => findTask(d));
+  }
   if (state.selectedProjectId === removed.id) {
     state.selectedProjectId = state.projects[0]?.id || null;
   }
@@ -517,11 +565,18 @@ app.post('/api/tasks', (req, res) => {
   }
   const when = resolveScheduledForFromRequest(req.body);
   if (when && when.error) return res.status(400).json({ error: when.error });
+  const projectId = state.selectedProjectId ?? null;
   const task = {
     id: crypto.randomUUID(),
+    projectId,
     title: String(title).trim(),
     prompt: String(prompt),
-    dependencies: Array.isArray(dependencies) ? dependencies.filter((d) => findTask(d)) : [],
+    dependencies: Array.isArray(dependencies)
+      ? dependencies.filter((d) => {
+          const dep = findTask(d);
+          return dep && sameProject(dep.projectId, projectId);
+        })
+      : [],
     status: 'pending',
     exitCode: null,
     startedAt: null,
@@ -546,7 +601,9 @@ app.put('/api/tasks/:id', (req, res) => {
   if (title !== undefined) task.title = String(title).trim();
   if (prompt !== undefined) task.prompt = String(prompt);
   if (Array.isArray(dependencies)) {
-    task.dependencies = dependencies.filter((d) => d !== task.id && findTask(d));
+    task.dependencies = dependencies.filter(
+      (d) => d !== task.id && findTask(d) && sameProject(findTask(d).projectId, task.projectId)
+    );
   }
   if (skipReview !== undefined) task.skipReview = !!skipReview;
   if (scheduledFor !== undefined || scheduledForMs !== undefined) {
@@ -635,7 +692,7 @@ app.delete('/api/tasks/:id', (req, res) => {
 });
 
 app.post('/api/work', (req, res) => {
-  tryDispatch({ manual: true });
+  tryDispatch({ manual: true, onlyProjectId: state.selectedProjectId });
   res.json({ runningCount: runningProcs.size });
 });
 

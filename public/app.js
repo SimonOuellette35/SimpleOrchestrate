@@ -70,6 +70,10 @@ async function api(path, opts = {}) {
 
 async function refresh() {
   currentState = await api('/api/state');
+  if (viewingLogId && !currentState.tasks.some((t) => t.id === viewingLogId)) {
+    viewingLogId = null;
+    els.logModal.classList.add('hidden');
+  }
   // Rebuilding the task list and header <select>s closes the native datetime-local
   // popover in Chromium when the user is still picking. Pause heavy DOM work.
   if (document.activeElement === els.taskSchedule) {
