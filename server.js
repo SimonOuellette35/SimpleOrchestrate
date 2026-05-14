@@ -61,6 +61,7 @@ function saveState() {
       archived: t.archived ?? false,
       modelOverride: t.modelOverride ?? null,
       scheduledFor: t.scheduledFor ?? null,
+      sessionId: t.sessionId ?? null,
     })),
   };
   fs.writeFileSync(DATA_FILE, JSON.stringify(snapshot, null, 2));
@@ -344,14 +345,21 @@ function spawnTask(task) {
     saveState();
     return;
   }
+  const parentSession = state.tasks.find(
+    (t) => task.dependencies.includes(t.id) && t.sessionId
+  )?.sessionId;
+
   const claudeArgs = [
     '-p',
     '--model', effectiveModel,
     '--permission-mode', 'bypassPermissions',
     '--output-format', 'stream-json',
     '--verbose',
-    `The title of this task is "${task.title}". Here is what you need to do: ${task.prompt}`,
   ];
+  if (parentSession) claudeArgs.push('--resume', parentSession);
+  claudeArgs.push(
+    `The title of this task is "${task.title}". Here is what you need to do: ${task.prompt}`
+  );
 
   let command, args;
   if (state.condaEnv) {
@@ -371,23 +379,12 @@ function spawnTask(task) {
 
   runningProcs.set(task.id, child);
 
-  const rl = readline.createInterface({ input: child.stdout });
-  rl.on('line', (line) => {
-    if (!line.trim()) return;
-    try {
-      const ev = JSON.parse(line);
-      const text = formatStreamEvent(ev);
-      if (text) logStream.write(text);
-    } catch {
-      logStream.write(line + '\n');
-    }
-  });
-  child.stderr.on('data', (chunk) => logStream.write(`[stderr] ${chunk}`));
-
   let finalized = false;
+  let resultTimer = null;
   function finalizeOnce(code) {
     if (finalized) return;
     finalized = true;
+    if (resultTimer) { clearTimeout(resultTimer); resultTimer = null; }
     runningProcs.delete(task.id);
     const n = code == null ? -1 : code;
     task.exitCode = n;
@@ -400,8 +397,34 @@ function spawnTask(task) {
     tryDispatch();
   }
 
-  // Prefer 'exit' for state: the process is done and billing is over, while 'close'
-  // can lag or never fire if stdio teardown + readline interact badly.
+  const rl = readline.createInterface({ input: child.stdout });
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    try {
+      const ev = JSON.parse(line);
+      if (ev.type === 'system' && ev.subtype === 'init' && ev.session_id) {
+        task.sessionId = ev.session_id;
+        saveState();
+      }
+      const text = formatStreamEvent(ev);
+      if (text) logStream.write(text);
+      // The CLI reports completion via a 'result' event. If the process doesn't
+      // exit shortly after, force-finalize so the task doesn't stay "running".
+      if (ev.type === 'result' && !finalized && !resultTimer) {
+        const code = ev.subtype === 'success' ? 0 : 1;
+        resultTimer = setTimeout(() => {
+          if (finalized) return;
+          logStream.write('\n=== Process did not exit after result event; force-finalizing ===\n');
+          finalizeOnce(code);
+          try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+        }, 5000);
+      }
+    } catch {
+      logStream.write(line + '\n');
+    }
+  });
+  child.stderr.on('data', (chunk) => logStream.write(`[stderr] ${chunk}`));
+
   child.on('error', (err) => {
     logStream.write(`\n=== Spawn error: ${err.message} ===\n`);
     finalizeOnce(-1);
