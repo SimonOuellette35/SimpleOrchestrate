@@ -804,41 +804,54 @@ els.logClose.addEventListener('click', () => {
   viewingLogId = null;
 });
 
+function hasSelectionInside(el) {
+  const sel = window.getSelection();
+  return sel && sel.rangeCount > 0 && !sel.isCollapsed && el.contains(sel.anchorNode);
+}
+
+function setTextIfChanged(el, text) {
+  if (el.textContent === text) return false;
+  el.textContent = text;
+  return true;
+}
+
 async function refreshLog() {
   if (!viewingLogId) return;
+  if (hasSelectionInside(els.logBody)) return;
   try {
     const res = await fetch(`/api/logs/${viewingLogId}`);
     const text = await res.text();
     const atBottom = els.logBody.scrollTop + els.logBody.clientHeight >= els.logBody.scrollHeight - 20;
-    els.logBody.textContent = text;
-    if (atBottom) els.logBody.scrollTop = els.logBody.scrollHeight;
+    if (setTextIfChanged(els.logBody, text) && atBottom)
+      els.logBody.scrollTop = els.logBody.scrollHeight;
   } catch {}
 }
 
 async function refreshConsole() {
   if (!editingTaskId) {
     els.consoleTitle.textContent = 'no task selected';
-    els.consoleBody.textContent = 'Select a task above to view its Claude Code output.';
+    setTextIfChanged(els.consoleBody, 'Select a task above to view its Claude Code output.');
     return;
   }
   const task = currentState.tasks.find((t) => t.id === editingTaskId);
   if (!task) return;
   els.consoleTitle.textContent = task.title;
   if (!task.logFile) {
-    els.consoleBody.textContent = '(no output yet — task has not started)';
+    setTextIfChanged(els.consoleBody, '(no output yet — task has not started)');
     return;
   }
+  if (hasSelectionInside(els.consoleBody)) return;
   try {
     const res = await fetch(`/api/logs/${task.id}`);
     if (!res.ok) {
-      els.consoleBody.textContent = '(log unavailable)';
+      setTextIfChanged(els.consoleBody, '(log unavailable)');
       return;
     }
     const text = await res.text();
     const atBottom =
       els.consoleBody.scrollTop + els.consoleBody.clientHeight >= els.consoleBody.scrollHeight - 20;
-    els.consoleBody.textContent = text || '(empty)';
-    if (atBottom) els.consoleBody.scrollTop = els.consoleBody.scrollHeight;
+    if (setTextIfChanged(els.consoleBody, text || '(empty)') && atBottom)
+      els.consoleBody.scrollTop = els.consoleBody.scrollHeight;
   } catch {}
 }
 
